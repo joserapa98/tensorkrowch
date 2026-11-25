@@ -104,6 +104,12 @@ class TTRSS(RecursiveSketching):  # MARK: TTRSS
     values into the local tensors. Only the center keeps the isometric
     lifting maps needed to start both sketch recursions.
 
+    Removing SVD truncation does not by itself guarantee interpolation of
+    every queried configuration. The prefix/suffix intersections also need
+    the appropriate rank; general sample sets can produce rectangular or
+    singular intersections. See :ref:`decompositions-sketching` for the
+    distinction between local solve residuals and interpolation errors.
+
     ``source`` defines how inputs are evaluated. Accepted finite sources are
     :class:`~tensorkrowch.decompositions.DenseTensorSource`,
     :class:`~tensorkrowch.decompositions.SparseTensorSource`,

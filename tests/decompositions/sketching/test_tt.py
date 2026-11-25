@@ -1253,3 +1253,114 @@ def test_continuous_matrix_rss_uses_output_basis_sites(out_shape):
     torch.testing.assert_close(
         result.evaluate(embedding(coordinates), in_sites=(0, 1), out_sites=()),
         function(coordinates))
+
+
+class TestTTRSSInterpolation:
+
+    @pytest.mark.parametrize('center', [0, 2, 4])
+    @pytest.mark.parametrize('dtype', [torch.float64, torch.complex128])
+    @pytest.mark.parametrize('joint_fit', [False, True])
+    def test_nonsingular_nested_cross_interpolates_every_fiber(
+            self, center, dtype, joint_fit):
+        generator = torch.Generator().manual_seed(8)
+        target = torch.randn(3, 2, 3, 2, 3, dtype=dtype,
+                             generator=generator)
+        # Distinct first and last coordinates give square three-row pivots
+        # at every cut. No low-rank assumption is imposed on the full tensor.
+        samples = torch.tensor([[0, 0, 0, 0, 0],
+                                [1, 1, 1, 1, 1],
+                                [2, 0, 2, 0, 2]])
+        source = target
+        callback = None
+        if joint_fit:
+            source = torch.ones(target.shape, dtype=torch.float64)
+
+            def callback(configurations, phis):
+                values = target[tuple(configurations.configurations.T)]
+                for phi, index in zip(phis, configurations.phi_indices):
+                    phi.coefficients = values[index]
+                return phis
+
+        result = tk.decompositions.TTRSS(
+            source, fit_transform=callback).fit(
+                samples, rank=3, center=center, collect_metrics=True)
+        queries = []
+        for site, dimension in enumerate(target.shape):
+            left = (torch.unique(samples[:, :site], dim=0) if site else
+                    samples.new_empty(1, 0))
+            right = (torch.unique(samples[:, site + 1:], dim=0)
+                     if site < target.ndim - 1 else samples.new_empty(1, 0))
+            selections = _grid((len(left), dimension, len(right)))
+            queries.append(torch.cat((left[selections[:, 0]],
+                                      selections[:, 1:2],
+                                      right[selections[:, 2]]), dim=1))
+        queries = torch.unique(torch.cat(queries), dim=0)
+        torch.testing.assert_close(
+            result.to_format().evaluate(queries), target[tuple(queries.T)],
+            rtol=1e-10, atol=1e-11)
+        assert all(record.discarded_sq_norm == 0
+                   for record in result.metrics.truncations)
+        assert max(record.rel_residual
+                   for record in result.metrics.local_solves) < 1e-10
+        # Exact interpolation of the queried fibers is not dense recovery.
+        error = (result.contract_dense() - target).norm() / target.norm()
+        assert error > 1e-3
+
+    @pytest.mark.parametrize('center', [0, 2, 4])
+    @pytest.mark.parametrize('dtype', [torch.float64, torch.complex128])
+    def test_rectangular_cross_recovers_captured_low_rank_tensor(
+            self, center, dtype):
+        target = _rank_two_tensor((2, 3, 2, 3, 2), dtype)
+        samples = torch.tensor([[0, 0, 0, 0, 0],
+                                [1, 1, 0, 2, 0],
+                                [0, 2, 1, 1, 1],
+                                [1, 2, 1, 0, 1]])
+        result = tk.decompositions.TTRSS(target).fit(
+            samples, rank=2, center=center)
+        torch.testing.assert_close(result.contract_dense(), target,
+                                   rtol=1e-10, atol=1e-11)
+
+    @pytest.mark.parametrize('center', [0, 1, 2])
+    @pytest.mark.parametrize('dtype', [torch.float64, torch.complex128])
+    def test_singular_pivots_match_generalized_cross(self, center, dtype):
+        target = torch.ones(2, 2, 2, dtype=dtype)
+        target[0, 1, 0], target[1, 0, 1] = 2, 3
+        if dtype.is_complex:
+            target[0, 1, 0] += .5j
+        samples = torch.tensor([[0, 0, 0], [1, 1, 1]])
+        # Both pivot matrices are all-ones 2x2 matrices. Their MP inverse
+        # is an all-ones matrix divided by four. Contracting Phi_1 P_1^+
+        # Phi_2 P_2^+ Phi_3 gives these values, independent of x_1 and x_3.
+        expected = target.new_tensor([
+            1.5, 1.25 + (.125j if dtype.is_complex else 0)])
+        expected = expected.reshape(1, 2, 1).expand(2, 2, 2)
+        result = tk.decompositions.TTRSS(target).fit(
+            samples, rank=2, rtol=1e-24, center=center,
+            collect_metrics=True)
+        torch.testing.assert_close(result.contract_dense(), expected,
+                                   rtol=1e-10, atol=1e-11)
+        assert sum(float(record.discarded_sq_norm)
+                   for record in result.metrics.truncations) < 1e-28
+        # Nested sets alone are insufficient when their pivots are singular.
+        assert not torch.allclose(result.to_format().evaluate(samples),
+                                  target[tuple(samples.T)])
+
+    @pytest.mark.parametrize('center', [0, 1, 2])
+    @pytest.mark.parametrize('dtype', [torch.float64, torch.complex128])
+    def test_rectangular_cross_preserves_samples_but_not_every_fiber(
+            self, center, dtype):
+        target = torch.ones(2, 2, 2, dtype=dtype)
+        target[1, :, 1] = -1
+        samples = torch.tensor([[0, 0, 0], [1, 0, 0]])
+        result = tk.decompositions.TTRSS(target).fit(
+            samples, rank=10, rtol=1e-24, center=center,
+            collect_metrics=True)
+        # The pivot shapes are 2x1. They have maximal rank, but do not
+        # capture the second direction seen when the last fiber is opened.
+        torch.testing.assert_close(result.to_format().evaluate(samples),
+                                   target[tuple(samples.T)],
+                                   rtol=1e-11, atol=1e-12)
+        error = (result.contract_dense() - target).norm() / target.norm()
+        torch.testing.assert_close(error, error.new_tensor(2 ** -.5))
+        assert sum(float(record.discarded_sq_norm)
+                   for record in result.metrics.truncations) < 1e-28

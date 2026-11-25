@@ -794,6 +794,8 @@ The input TT remains unchanged:
    converter = d.TT2TR(initial_tt)
    result = converter.fit(rank=2, loop_opener=opener, rtol=1e-8)
 
+.. _decompositions-sketching:
+
 Recursive sketching
 -------------------
 
@@ -836,6 +838,23 @@ by default, so they need neither argument.
 site: local SVDs act on both sides there and on the outgoing side elsewhere.
 Singular spectra remain absorbed in the prepared tensors. ``batch_size``
 limits source-evaluation batches, not the number of sketch samples.
+
+Removing SVD truncation is not a general guarantee of cross interpolation.
+Classical TT-cross interpolates its queried fibers when the prefix/suffix
+sets are nested and their intersection matrices are square and nonsingular.
+TT-RSS instead keeps the distinct prefixes and suffixes of the supplied
+samples. Their counts can differ, giving rectangular intersections, and the
+local equations are solved in least squares. Such sketches can recover a
+low-rank tensor exactly when they capture its required spaces, but need not
+interpolate every queried fiber of an arbitrary tensor.
+
+Local solve residuals measure these equations over complete prepared Phi
+tensors. They are distinct from amplitude errors on the original samples and
+from errors over all queried configurations. Even with negligible local SVD
+errors, unstable interpolation factors can amplify floating-point errors
+along a long chain. For Born probabilities, global normalization is a
+further distinction: preserving sampled amplitudes does not fix how much
+mass the reconstructed tensor assigns outside those samples.
 
 TR-RSS: a tensor ring from evaluations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

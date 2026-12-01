@@ -1,0 +1,1090 @@
+"""
+This script contains:
+
+    Classes:
+        * _TTALSBackend
+        * _TTSampledALSBackend
+        * TTALS
+
+    Functions:
+        * _standard_tt_cores
+        * _result_tt_cores
+        * _feasible_tt_rank
+        * _prepare_tt_cores
+        * _gauge_core_update
+        * _direct_sampled_tt_design
+        * tt_als
+"""
+
+from dataclasses import asdict, replace
+from math import prod
+from typing import Mapping, Optional, Sequence, TYPE_CHECKING, Tuple, Union
+
+import torch
+
+from tensorkrowch.formats.formats1d import TensorFormat1D, _MatrixFormat1D
+from tensorkrowch.formats.quantics import _QuanticsVector, _QuanticsMatrix
+
+from tensorkrowch.decompositions._utils import (_normalize_rank)
+from tensorkrowch.decompositions.als.convergence import ConvergencePolicy
+from tensorkrowch.decompositions.als.driver import (ALSBackend,
+                                                    ALSSweepDriver,
+                                                    _report_als_result)
+from tensorkrowch.decompositions.als.environments import (_updated_cores,
+                                                          TTEnvironmentCache,
+                                                          _environment_norm,
+                                                          _fiber_indices,
+                                                          _sampled_product)
+from tensorkrowch.decompositions.als.gauges import (_absorb_factor,
+                                                    _factor_core)
+from tensorkrowch.decompositions.als.problem import ALSProblem
+from tensorkrowch.decompositions.als.sampling import (ObservedRows,
+                                                      SampleBatch,
+                                                      SamplingPolicy,
+                                                      TTLeverageRows,
+                                                      UniformRows,
+                                                      _evaluate_fibers,
+                                                      )
+from tensorkrowch.decompositions.als.solvers import (LeastSquaresSolver,
+                                                     _solve_local_proposal)
+from tensorkrowch.decompositions.metrics import LocalSolveRecord
+from tensorkrowch.decompositions.observers import (DecompositionEvent,
+                                                   _normalize_verbosity,
+                                                   _resolve_observer)
+from tensorkrowch.decompositions.results import (TTDecomposition,
+                                                 _result_from_source)
+from tensorkrowch.decompositions.sources import (
+    ConfigurationBatch,
+    as_tensor_source,
+    SparseTensorSource,
+    BaseSource,
+)
+from tensorkrowch.decompositions.sources.base import _tensor_view
+from tensorkrowch.decompositions.sources.dense import DenseTensorSource
+
+
+if TYPE_CHECKING:
+    from tensorkrowch.decompositions.sources.factory import SourceLike
+
+
+def _standard_tt_cores(cores: Union[TTDecomposition, Sequence[torch.Tensor]],
+                       in_dim: Sequence[int]) -> Tuple[torch.Tensor, ...]:
+    """Normalizes lightweight or standard OBC core shapes."""
+    if isinstance(cores, TensorFormat1D):
+        if cores._cyclic:
+            raise ValueError('Initial cores should have open topology')
+        if cores.n_batches:
+            raise ValueError('Batched TT cores are not supported by TT-ALS')
+        cores = cores._effective_cores()
+    if isinstance(cores, (str, bytes)) or \
+            not isinstance(cores, Sequence):
+        raise TypeError(
+            '`initial_cores` should be a TTDecomposition or a core sequence')
+    cores = tuple(cores)
+    if len(cores) != len(in_dim):
+        raise ValueError('`initial_cores` should contain one core per site')
+    if not all(isinstance(core, torch.Tensor) for core in cores):
+        raise TypeError('`initial_cores` should contain torch.Tensor objects')
+
+    standard = []
+    n_sites = len(cores)
+    for site, (core, site_in_dim) in enumerate(zip(cores, in_dim)):
+        if n_sites == 1:
+            if core.ndim == 1:
+                core = core.reshape(1, core.shape[0], 1)
+            elif (core.ndim != 3) or \
+                    (core.shape[0] != 1) or (core.shape[-1] != 1):
+                raise ValueError(
+                    'A one-site core should have shape (input,) or '
+                    '(1, input, 1)')
+        elif site == 0:
+            if core.ndim == 2:
+                core = core.unsqueeze(0)
+            elif (core.ndim != 3) or (core.shape[0] != 1):
+                raise ValueError(
+                    'The first core should have shape (input, right rank) or '
+                    '(1, input, right rank)')
+        elif site == (n_sites - 1):
+            if core.ndim == 2:
+                core = core.unsqueeze(-1)
+            elif (core.ndim != 3) or (core.shape[-1] != 1):
+                raise ValueError(
+                    'The last core should have shape (left rank, input) or '
+                    '(left rank, input, 1)')
+        elif core.ndim != 3:
+            raise ValueError(
+                'Interior cores should have left rank, input and right rank '
+                'dimensions')
+        if core.shape[1] != site_in_dim:
+            raise ValueError(
+                '`initial_cores` input dimensions should match the source')
+        standard.append(core)
+
+    return TTEnvironmentCache._validate_cores(tuple(standard))
+
+
+def _result_tt_cores(
+    cores: Sequence[torch.Tensor]
+) -> Tuple[torch.Tensor, ...]:
+    """Removes explicit unit ranks from TT boundary ``cores``."""
+    cores = tuple(cores)
+    if len(cores) == 1:
+        return (cores[0].squeeze(0).squeeze(-1),)
+    return (cores[0].squeeze(0), *cores[1:-1], cores[-1].squeeze(-1))
+
+
+def _feasible_tt_rank(in_dim: Sequence[int],
+                      rank: Union[int, Sequence[int]]) -> Tuple[int, ...]:
+    """Clips each requested TT rank to its algebraic maximum."""
+    ranks = _normalize_rank(rank, len(in_dim) - 1)
+    ranks = [min(cap, prod(in_dim[:cut]), prod(in_dim[cut:]))
+             for cut, cap in enumerate(ranks, 1)]
+    for site in range(1, len(ranks)):
+        ranks[site] = min(ranks[site], ranks[site - 1] * in_dim[site])
+    for site in reversed(range(len(ranks) - 1)):
+        ranks[site] = min(ranks[site], ranks[site + 1] * in_dim[site + 1])
+    return tuple(ranks)
+
+
+def _prepare_tt_cores(cores: Sequence[torch.Tensor],
+                      sites: Sequence[int],
+                      direction: str) -> Tuple[torch.Tensor, ...]:
+    """Moves QR factors through ``sites`` into their directional neighbors."""
+    prepared = list(cores)
+    offset = 1 if direction == 'forward' else -1
+    for site in sites:
+        prepared[site], factor = _factor_core(prepared[site], direction)
+        receiver = site + offset
+        prepared[receiver] = _absorb_factor(
+            factor, prepared[receiver], direction)
+    return tuple(prepared)
+
+
+def _gauge_core_update(cores: Sequence[torch.Tensor],
+                       fixed_sites: Sequence[int],
+                       orthogonalize: bool,
+                       direction: str,
+                       site: int,
+                       proposal: torch.Tensor) -> Mapping[int, torch.Tensor]:
+    """Builds one atomic current-plus-receiver gauge update."""
+    receiver = site + 1 if direction == 'forward' else site - 1
+    legal_receiver = (0 <= receiver < len(cores)) and \
+        (receiver not in fixed_sites)
+    if orthogonalize and legal_receiver:
+        gauged_core, factor = _factor_core(proposal, direction)
+    else:
+        gauged_core, factor = proposal, None
+
+    replacements = {site: gauged_core}
+    if factor is not None:
+        replacements[receiver] = _absorb_factor(
+            factor, cores[receiver], direction)
+    return replacements
+
+
+class _TTALSBackend:  # MARK: _TTALSBackend
+    """Adapts complete-tensor and observed-entry TT solves to the driver."""
+
+    def __init__(self,
+                 problem: ALSProblem,
+                 cores: Sequence[torch.Tensor],
+                 target: Optional[torch.Tensor],
+                 solver: LeastSquaresSolver,
+                 orthogonalize: bool,
+                 fixed_sites: Sequence[int],
+                 renormalize: bool) -> None:
+        self.problem = problem
+        self.full_target = None if target is None else target.reshape(-1)
+        self.solver = solver
+        self.orthogonalize = orthogonalize
+        self.fixed_sites = frozenset(fixed_sites)
+        self.cache = TTEnvironmentCache(
+            cores, renormalize=renormalize)
+        self.sample_batch = None
+        self.current_target = self.full_target
+        self._direction = None
+
+    @property
+    def n_sites(self) -> int:
+        """Number of cores in this backend."""
+        return len(self.cache.cores)
+
+    @property
+    def trainable_sites(self) -> Sequence[int]:
+        """Sites that may receive local updates."""
+        return tuple(site for site in range(self.n_sites)
+                     if site not in self.fixed_sites)
+
+    @property
+    def cores(self) -> Sequence[torch.Tensor]:
+        """Current cores in original site order."""
+        return self.cache.cores
+
+    def prepare_sweep(self,
+                      order: Sequence[int],
+                      sweep: int) -> Tuple[Optional[int], bool]:
+        """
+        Prepares directional environments and the current sampling
+        generation.
+        """
+        self._direction = 'forward' if order[0] == 0 else 'reverse'
+        if self.problem.observations is None:
+            self.cache.prepare_sweep(order)
+            self.current_target = self.full_target
+            return None, False
+
+        refreshed = self.sample_batch is None
+        if refreshed:
+            self.sample_batch = ObservedRows(self.problem.observations).draw(
+                self.cache, order[0], None)
+            self.current_target = self.problem.observations.support_values
+        self.cache.prepare_sweep(order, samples=self.sample_batch)
+        return self.sample_batch.generation, refreshed
+
+    def update_site(self,
+                    site: int,
+                    sweep: int,
+                    return_record: bool) -> Optional[LocalSolveRecord]:
+        """Builds one local proposal and its atomic gauge update."""
+        environment = self.cache.design(site, compact=True)
+        proposal, record = _solve_local_proposal(
+            solver=self.solver, environment=environment,
+            target=self.current_target, current=self.cache.cores[site],
+            site=site, sweep=sweep, return_record=return_record,
+            problem=self.problem, log_scale=self.cache.log_scale,
+            indices=None,
+            samples=self.sample_batch, core_versions=self.cache.core_versions,
+            compact=True)
+        replacements = _gauge_core_update(
+            cores=self.cache.cores,
+            fixed_sites=self.fixed_sites,
+            orthogonalize=self.orthogonalize,
+            direction=self._direction,
+            site=site,
+            proposal=proposal)
+        self._update(replacements)
+        return record
+
+    def skip_site(self, site: int) -> None:
+        """Advances the cache through one frozen site."""
+        self.cache.design(site, compact=True)
+        self.cache.update({})
+
+    def _update(self, replacements: Mapping[int, torch.Tensor]) -> None:
+        """Applies one complete local update to its environment owner."""
+        self.cache.update(replacements)
+
+    def measure_objective(self,
+                          problem: ALSProblem) -> Tuple[
+            torch.Tensor, torch.Tensor]:
+        """Measures the complete-sweep objective on its fixed entries."""
+        return problem._model_error(self.cores, self.full_target)
+
+    def snapshot(self) -> Sequence[torch.Tensor]:
+        """Returns the cores forming the current approximation."""
+        return tuple(core.clone() for core in self.cache.cores)
+
+    def restore(self, cores: Sequence[torch.Tensor]) -> None:
+        """Restores a saved approximation and refreshes its dependent state."""
+        self.cache = TTEnvironmentCache(
+            cores, renormalize=self.cache.renormalize, zipup=self.cache.zipup)
+
+
+def _direct_sampled_tt_design(cores: Sequence[torch.Tensor],
+                              site: int,
+                              indices: torch.Tensor,
+                              renormalize: bool,
+                              compact: bool = False,
+                              zipup: bool = False) -> Tuple[
+            torch.Tensor, torch.Tensor]:
+    """
+    Builds correlated sampled TT rows for one independently drawn ``site``.
+    """
+    if compact:
+        indices = _fiber_indices(
+            indices, site, tuple(core.shape[1] for core in cores))
+    n_copies = cores[site].shape[1] if compact else 1
+    n_samples = indices.shape[0]
+    left = cores[0].new_ones((n_samples, 1))
+    right = cores[0].new_ones((n_samples, 1))
+    log_scale = cores[0].real.new_zeros(())
+
+    for current in range(site):
+        left = _sampled_product(
+            left.unsqueeze(1), cores[current], indices[:, current],
+            zipup=zipup).squeeze(1)
+        if renormalize:
+            norm = _environment_norm(left, n_copies)
+            if norm > 0:
+                left = left / norm
+                log_scale = log_scale + norm.log()
+    for current in reversed(range(site + 1, len(cores))):
+        right = _sampled_product(
+            right.unsqueeze(-1), cores[current], indices[:, current],
+            prepend=True, zipup=zipup).squeeze(-1)
+        if renormalize:
+            norm = _environment_norm(right, n_copies)
+            if norm > 0:
+                right = right / norm
+                log_scale = log_scale + norm.log()
+
+    if compact:
+        design = torch.einsum('ja,jb->jab', left, right)
+        return design.reshape(n_samples, -1), log_scale
+    basis = torch.nn.functional.one_hot(
+        indices[:, site], cores[site].shape[1]).to(
+            device=cores[0].device, dtype=cores[0].dtype)
+    design = torch.einsum(
+        'ja,jp,jb->japb', left, basis, right)
+    return design.reshape(n_samples, -1), log_scale
+
+
+class _TTSampledALSBackend:  # MARK: _TTSampledALSBackend
+    """Runs site-dependent uniform or mixed-canonical TT leverage sampling."""
+
+    def __init__(self,
+                 problem: ALSProblem,
+                 cores: Sequence[torch.Tensor],
+                 solver: LeastSquaresSolver,
+                 orthogonalize: bool,
+                 fixed_sites: Sequence[int],
+                 sampling_policy: SamplingPolicy,
+                 generator: Optional[torch.Generator],
+                 renormalize: bool) -> None:
+        self.problem = problem
+        self._cores = TTEnvironmentCache._validate_cores(cores)
+        self._versions = (0,) * len(self._cores)
+        self.solver = solver
+        self.orthogonalize = orthogonalize
+        self.fixed_sites = frozenset(fixed_sites)
+        self.sampling_policy = sampling_policy
+        self.n_samples = sampling_policy.n_samples
+        self.generator = generator
+        self.renormalize = renormalize
+        self.sampler = (UniformRows() if sampling_policy.method == 'uniform'
+                        else TTLeverageRows(
+                            lambda: self._cores,
+                            uniform_mix=sampling_policy.uniform_mix))
+        self._generation = None
+        self._direction = None
+        self._sweep = None
+
+    @property
+    def core_versions(self) -> Tuple[int, ...]:
+        """Versions read by each proposal at draw time."""
+        return self._versions
+
+    @property
+    def n_sites(self) -> int:
+        """Number of cores in this backend."""
+        return len(self._cores)
+
+    @property
+    def trainable_sites(self) -> Sequence[int]:
+        """Sites that may receive local updates."""
+        return tuple(site for site in range(self.n_sites)
+                     if site not in self.fixed_sites)
+
+    @property
+    def cores(self) -> Sequence[torch.Tensor]:
+        """Current cores in original site order."""
+        return self._cores
+
+    def _canonicalize_start(self, direction: str) -> None:
+        """Places the TT in mixed-canonical form at the first active site."""
+        versions = list(self._versions)
+        if direction == 'forward':
+            stop = min(self.fixed_sites, default=self.n_sites)
+            sites = range(stop - 1, 0, -1)
+            factor_direction = 'reverse'
+            receiver_offset = -1
+        else:
+            start = max(self.fixed_sites, default=-1) + 1
+            sites = range(start, self.n_sites - 1)
+            factor_direction = 'forward'
+            receiver_offset = 1
+        self._cores = _prepare_tt_cores(self._cores, sites, factor_direction)
+        for site in sites:
+            versions[site] += 1
+            versions[site + receiver_offset] += 1
+        self._versions = tuple(versions)
+
+    def _site_batch(self, site: int) -> Tuple[SampleBatch, torch.Tensor]:
+        """Draws complete fibers and reuses uniform targets when requested."""
+        if isinstance(self.sampler, UniformRows):
+            batch, _ = self.sampling_policy.sample(
+                self.sampler, self, site, self.n_samples, self.generator,
+                self._sweep)
+            return batch, self.sampler.evaluate(self.problem.source, batch)
+        self.sampler.generation = self._generation
+        batch = self.sampler.draw(self, site, self.n_samples, self.generator)
+        return batch, _evaluate_fibers(self.problem.source, batch)
+
+    def prepare_sweep(self,
+                      order: Sequence[int],
+                      sweep: int) -> Tuple[Optional[int], bool]:
+        """Prepares the initial QR gauge and current sampling generation."""
+        direction = 'forward' if order[0] == 0 else 'reverse'
+        if self.orthogonalize and (
+                (self._direction is None) or (direction == self._direction)):
+            self._canonicalize_start(direction)
+        generation = self.sampling_policy.generation(sweep)
+        refreshed = (self.sampling_policy.n_reuse_sweeps == 0) or (
+            generation != self._generation)
+        self._direction = direction
+        self._generation = generation
+        self._sweep = sweep
+        return generation, refreshed
+
+    def update_site(self,
+                    site: int,
+                    sweep: int,
+                    return_record: bool) -> Optional[LocalSolveRecord]:
+        """Builds one local proposal and its atomic gauge update."""
+        batch, target = self._site_batch(site)
+        indices = batch._get_indices(
+            tuple(core.shape[1] for core in self._cores),
+            self._cores[0].device)
+        environment, log_scale = _direct_sampled_tt_design(
+            self._cores, site, indices, self.renormalize, compact=True,
+            zipup=self.sampling_policy.zipup)
+        proposal, record = _solve_local_proposal(
+            solver=self.solver, environment=environment, target=target,
+            current=self._cores[site], site=site, sweep=sweep,
+            return_record=return_record, problem=self.problem,
+            log_scale=log_scale, indices=indices, samples=batch,
+            core_versions=self._versions, compact=True)
+        replacements = _gauge_core_update(
+            cores=self._cores,
+            fixed_sites=self.fixed_sites,
+            orthogonalize=self.orthogonalize,
+            direction=self._direction,
+            site=site,
+            proposal=proposal)
+        self._update(replacements)
+        return record
+
+    def skip_site(self, site: int) -> None:
+        """Advances the sweep through a fixed core."""
+        return None
+
+    def _update(self, replacements: Mapping[int, torch.Tensor]) -> None:
+        """Validates and applies the solved core and any gauge receiver."""
+        self._cores, self._versions = _updated_cores(
+            self._cores, self._versions, replacements,
+            TTEnvironmentCache._validate_cores)
+
+    def measure_objective(self,
+                          problem: ALSProblem) -> Tuple[
+            torch.Tensor, torch.Tensor]:
+        """Measures the complete-sweep objective on its fixed entries."""
+        return problem._model_error(self.cores,
+                                    zipup=self.sampling_policy.zipup)
+
+    def snapshot(self) -> Sequence[torch.Tensor]:
+        """Returns the cores forming the current approximation."""
+        return tuple(core.clone() for core in self._cores)
+
+    def restore(self, cores: Sequence[torch.Tensor]) -> None:
+        """Restores a saved approximation and refreshes its dependent state."""
+        self._cores = TTEnvironmentCache._validate_cores(cores)
+
+
+class TTALS:  # MARK: TTALS
+    """
+    Approximates a fixed finite tensor by one-site TT-ALS.
+
+    Construction fixes the source, its dimensions and the weighted objective.
+    Repeated :meth:`fit` calls can use different ranks, initial cores, samplers
+    and solvers. Exact fits cache all target values on first use; sampled fits
+    query only their selected configurations. A sparse boolean mask defines
+    permanent observations, including observed values that are zero.
+
+    Vector, matrix and Quantics sources use the same scalar local solves;
+    the result restores the source's paired dimensions and coordinate metadata.
+    Continuous inputs need discretization before ALS. Structural batches are
+    not supported. Sweeps alternate forward and reverse; each directional
+    pass counts once toward ``max_sweeps``.
+
+    Parameters
+    ----------
+    source : BaseSource, TensorFormat1D, MPS, MPO or torch.Tensor
+        Finite tensor input, with shape and evaluation defined by the source.
+    mask : BaseSource or torch.Tensor, optional
+        Boolean tensor of participating entries. ``True`` participates;
+        ``False`` is missing. A sparse mask fixes its stored true entries.
+    weights : torch.Tensor, optional
+        Non-negative multiplicative residual weights with shape ``in_dim``
+        of the scalar problem; matrix input/output pairs are fused.
+    out_device : str or torch.device, optional
+        Device where finalized cores are stored. The default is ``"cpu"``;
+        ``None`` keeps them on the computation device.
+
+    Examples
+    --------
+    >>> engine = tk.decompositions.TTALS(torch.ones(2, 3))
+    >>> result = engine.fit(rank=1)
+    >>> tuple(result.contract_dense().shape)
+    (2, 3)
+    """
+
+    _topology = 'tt'
+    _result_type = TTDecomposition
+
+    def __init__(self,
+                 source: 'SourceLike',
+                 *,
+                 mask: Optional[Union[BaseSource, torch.Tensor]] = None,
+                 weights: Optional[torch.Tensor] = None,
+                 out_device: Optional[
+                     Union[str, torch.device]] = 'cpu') -> None:
+        self._source = as_tensor_source(source)
+        if not self._source.is_discrete_tensor:
+            raise ValueError('`source` should represent a discrete tensor')
+        if self._source.n_batches:
+            raise ValueError('`source` should not have structural batch axes')
+        tensor_source = _tensor_view(self._source)
+        if isinstance(mask, torch.Tensor) and self._source.is_matrix and \
+                (tuple(mask.shape) != tensor_source.in_dim):
+            mask = DenseTensorSource.matrix(
+                mask, ordering=getattr(self._source, '_ordering', 'grouped'))
+        mask_source = None if mask is None else as_tensor_source(mask)
+        mask_view = None if mask_source is None else _tensor_view(mask_source)
+        problem = ALSProblem(source=tensor_source,
+                             mask=mask_view, weights=weights)
+        if isinstance(mask_source, SparseTensorSource):
+            if mask_source.dtype != torch.bool:
+                raise TypeError('`mask` should contain boolean values')
+            if mask_source.out_shape and not mask_source.is_matrix:
+                raise ValueError('Sparse `mask` should store scalar entries')
+            indices = mask_source.support.values[mask_source.support_values]
+            if mask_source.is_matrix:
+                sizes = indices.new_tensor(mask_source.out_dim)
+                indices = indices[:, ::2] * sizes + indices[:, 1::2]
+            elif mask_source.in_sites != tuple(range(mask_source.n_sites)):
+                indices = indices[:, tuple(mask_source.in_sites.index(site)
+                                           for site in range(
+                                               mask_source.n_sites))]
+            values = tensor_source.evaluate(ConfigurationBatch(indices))
+            observations = SparseTensorSource(
+                indices, values, tensor_source.in_dim)
+            row_weights = problem.entry_weights(observations.support.values)
+            if row_weights is not None:
+                row_weights = row_weights.to(values.real.dtype)
+            problem = ALSProblem(source=tensor_source,
+                                 observations=observations,
+                                 weights=row_weights)
+        self._problem = problem
+        self._out_device = None if out_device is None else torch.device(
+            out_device)
+        self._target = None
+
+    @property
+    def source(self) -> 'BaseSource':
+        """Original source, including its tensor or coordinate metadata."""
+        return self._source
+
+    @property
+    def in_dim(self) -> Tuple[int, ...]:
+        """Input dimension fixed by the source or completion problem."""
+        return self._problem.in_dim
+
+    @property
+    def problem(self) -> ALSProblem:
+        """Fixed source, mask and residual weights used by this engine."""
+        return self._problem
+
+    @property
+    def out_device(self) -> Optional[torch.device]:
+        """Device where finalized cores are stored."""
+        return self._out_device
+
+    def _validate_initial_format(self, initial_cores: object) -> None:
+        """
+        Checks paired dimensions and Quantics layouts before scalarization.
+        """
+        if isinstance(initial_cores, _MatrixFormat1D):
+            if not self._source.is_matrix or \
+                    (initial_cores.in_dim != self._source.in_dim) or \
+                    (initial_cores.out_dim != self._source.out_dim):
+                raise ValueError(
+                    '`initial_cores` should match source input/output '
+                    'dimensions')
+        if isinstance(initial_cores, _QuanticsVector):
+            if initial_cores.layout != getattr(self._source, 'layout', None):
+                raise ValueError(
+                    '`initial_cores` should match the source digit layout')
+        elif isinstance(initial_cores, _QuanticsMatrix):
+            if (initial_cores.in_layout != getattr(
+                    self._source, 'in_layout', None)) or \
+                    (initial_cores.out_layout != getattr(
+                        self._source, 'out_layout', None)):
+                raise ValueError(
+                    '`initial_cores` should match source matrix layouts')
+
+    def _runtime_reference(self) -> torch.Tensor:
+        """
+        Returns one scalar carrying the source runtime without densifying.
+        """
+        if self._problem.observations is not None:
+            return self._problem.observations.support_values
+        if self._problem.source.dtype is not None:
+            return torch.empty(
+                (), device=self._problem.source.device,
+                dtype=self._problem.source.dtype)
+
+        indices = torch.zeros(
+            (1, len(self.in_dim)),
+            device=self._problem.source.device,
+            dtype=torch.long)
+        value = self._problem.source.evaluate(
+            ConfigurationBatch(indices, kind='indices'))
+        if value.shape != (1,):
+            raise ValueError(
+                'TT-ALS currently requires a scalar tensor source')
+        if not (value.is_floating_point() or value.is_complex()):
+            raise TypeError(
+                'The tensor source should return floating or complex values')
+        if not torch.isfinite(value).all():
+            raise ValueError(
+                'The tensor source should return only finite values')
+        return value
+
+    def _exact_target(self) -> torch.Tensor:
+        """Materializes and caches the scalar source in global site order."""
+        if self._target is None:
+            if self._problem.source is None:
+                raise ValueError(
+                    'Completion does not define unknown target entries')
+            target = self._problem.source.contract_dense()
+            if tuple(target.shape) != self.in_dim:
+                raise ValueError(
+                    'TT-ALS currently requires a scalar tensor source')
+            if not (target.is_floating_point() or target.is_complex()):
+                raise TypeError(
+                    'The tensor source should return floating or complex'
+                    ' values')
+            if not torch.isfinite(target).all():
+                raise ValueError(
+                    'The tensor source should return only finite values')
+            self._target = target.reshape(self.in_dim)
+        return self._target
+
+    def _random_cores(self,
+                      ranks: Sequence[int],
+                      dtype: torch.dtype,
+                      device: torch.device,
+                      generator: Optional[torch.Generator]) -> Tuple[
+            torch.Tensor, ...]:
+        """Initializes random TT cores at feasible ranks."""
+        boundary_ranks = (1, *ranks, 1)
+        cores = []
+        for site, site_in_dim in enumerate(self.in_dim):
+            core = torch.randn(
+                boundary_ranks[site],
+                site_in_dim,
+                boundary_ranks[site + 1],
+                device=device,
+                dtype=dtype,
+                generator=generator)
+            core = core / max(1, boundary_ranks[site] * site_in_dim) ** 0.5
+            cores.append(core)
+        return tuple(cores)
+
+    def _initial_cores(self,
+                       target: torch.Tensor,
+                       initial_cores: Optional[Union[
+                           TensorFormat1D, Sequence[torch.Tensor]]],
+                       rank: Optional[Union[int, Sequence[int]]],
+                       fixed_cores: Optional[Sequence[Optional[torch.Tensor]]],
+                       generator: Optional[
+                           torch.Generator]) -> Tuple[
+            Tuple[torch.Tensor, ...],
+            Tuple[int, ...]]:
+        """Builds and validates initialization plus fixed-site semantics."""
+        rank_caps = None if rank is None else _feasible_tt_rank(
+            self.in_dim, rank)
+        if initial_cores is None:
+            if rank_caps is None:
+                raise ValueError('`rank` is required without `initial_cores`')
+            cores = self._random_cores(
+                rank_caps, target.dtype, target.device, generator)
+        else:
+            cores = _standard_tt_cores(initial_cores, self.in_dim)
+
+        if any((core.device != target.device) or (core.dtype != target.dtype)
+               for core in cores):
+            raise ValueError(
+                'Initial cores and source values should share dtype and '
+                'device')
+        current_ranks = tuple(core.shape[-1] for core in cores[:-1])
+        if (rank_caps is not None) and any(
+                current > cap
+                for current, cap in zip(current_ranks, rank_caps)):
+            raise ValueError(
+                '`initial_cores` exceed the requested `rank` caps')
+        algebraic_caps = _feasible_tt_rank(self.in_dim, current_ranks)
+        if any(current_rank > allowed
+               for current_rank, allowed in zip(current_ranks,
+                                                algebraic_caps)):
+            raise ValueError('Initial TT ranks are not algebraically feasible')
+
+        if any(not torch.isfinite(core).all() for core in cores):
+            raise ValueError(
+                '`initial_cores` should contain only finite values')
+        if fixed_cores is None:
+            return tuple(core.clone() for core in cores), ()
+        if isinstance(fixed_cores, (str, bytes)) or \
+                not isinstance(fixed_cores, Sequence):
+            raise TypeError(
+                '`fixed_cores` should contain one tensor or None per site')
+        fixed_cores = tuple(fixed_cores)
+        if len(fixed_cores) != len(self.in_dim):
+            raise ValueError('`fixed_cores` should contain one entry per site')
+
+        final_cores = list(cores)
+        fixed_sites = []
+        for site, fixed_core in enumerate(fixed_cores):
+            if fixed_core is None:
+                continue
+            if not isinstance(fixed_core, torch.Tensor):
+                raise TypeError(
+                    '`fixed_cores` should contain torch.Tensor objects '
+                    'or None')
+            if len(self.in_dim) == 1:
+                normalized = _standard_tt_cores(
+                    (fixed_core,), self.in_dim)[0]
+            else:
+                core = fixed_core
+                if (site == 0) and (core.ndim == 2):
+                    core = core.unsqueeze(0)
+                elif (site == (len(self.in_dim) - 1)) and (core.ndim == 2):
+                    core = core.unsqueeze(-1)
+                if core.ndim != 3:
+                    raise ValueError(
+                        'Every fixed core should use its standard or '
+                        'lightweight TT shape')
+                normalized = core
+            if normalized.shape != cores[site].shape:
+                raise ValueError(
+                    'Every fixed core should match its initialized core shape')
+            if (normalized.device != target.device) or \
+                    (normalized.dtype != target.dtype):
+                raise ValueError(
+                    'Fixed cores and source values should share runtime')
+            if not torch.isfinite(normalized).all():
+                raise ValueError(
+                    '`fixed_cores` should contain only finite values')
+            final_cores[site] = normalized
+            fixed_sites.append(site)
+        final_cores = TTEnvironmentCache._validate_cores(final_cores)
+        return final_cores, tuple(fixed_sites)
+
+    def _make_backend(self, problem: ALSProblem,
+                      cores: Sequence[torch.Tensor],
+                      target: Optional[torch.Tensor],
+                      solver: LeastSquaresSolver, orthogonalize: bool,
+                      fixed_sites: Sequence[int], renormalize: bool,
+                      generator: Optional[torch.Generator],
+                      sampler: Optional[SamplingPolicy]) -> ALSBackend:
+        """Builds the topology-specific full-row or sampled backend."""
+        if sampler is not None:
+            if (sampler.method == 'leverage') and (
+                    (not orthogonalize) or fixed_sites):
+                raise ValueError(
+                    'TT leverage requires `orthogonalize=True` without '
+                    'fixed cores')
+            return _TTSampledALSBackend(
+                problem, cores, solver, orthogonalize, fixed_sites, sampler,
+                generator, renormalize)
+        if orthogonalize:
+            stop = min(fixed_sites, default=len(cores))
+            cores = _prepare_tt_cores(
+                cores, range(stop - 1, 0, -1), 'reverse')
+        return _TTALSBackend(
+            problem, cores, target, solver, orthogonalize, fixed_sites,
+            renormalize)
+
+    def fit(self,
+            rank: Optional[Union[int, Sequence[int]]] = None,
+            initial_cores: Optional[Union[TensorFormat1D,
+                Sequence[torch.Tensor]]] = None,
+            fixed_cores: Optional[Sequence[Optional[torch.Tensor]]] = None,
+            orthogonalize: bool = True,
+            renormalize: bool = True,
+            sampler: Optional[SamplingPolicy] = None,
+            solver: Optional[LeastSquaresSolver] = None,
+            convergence: Optional[ConvergencePolicy] = None,
+            generator: Optional[torch.Generator] = None,
+            collect_metrics: bool = False,
+            verbose: Union[bool, int] = 0) -> 'TTDecomposition':
+        """
+        Fits a TT by alternating one-site least-squares solves.
+
+        Sweeps alternate forward and reverse. Each directional pass counts
+        once toward ``max_sweeps``.
+        Without ``initial_cores``, initializes random cores at the requested
+        ranks. To start from an SVD approximation, compute it separately and
+        pass its result as ``initial_cores``. Supplied cores are copied.
+
+        With ``orthogonalize=True``, prepares right-isometric cores before
+        the first sweep, starting at the right end of the initial trainable
+        segment.
+        This segment ends before the first fixed core, or at the chain's
+        right boundary when no cores are fixed. The contraction is preserved;
+        fixed cores and sites beyond that segment are unchanged.
+
+        Parameters
+        ----------
+        rank : int or sequence of int, optional
+            One upper bound per internal link, or a shared bound. Random ranks
+            are clipped to feasible dimensions. Required without
+            ``initial_cores``.
+        initial_cores : TensorFormat1D or sequence of torch.Tensor, optional
+            Initial approximation with matching topology, physical dimensions,
+            dtype and device. Its ranks must respect ``rank`` when provided.
+        fixed_cores : sequence of torch.Tensor or None, optional
+            One entry per site. Tensor entries replace the corresponding
+            initial core and remain bitwise unchanged throughout ALS.
+        orthogonalize : bool
+            Whether QR moves a factor into the immediate trainable neighbor
+            after each local solve. Defaults to ``True``. ``False`` replaces
+            cores directly. No factor is discarded if the receiver is
+            unavailable.
+        renormalize : bool
+            Whether cached environments remove global norms and retain their
+            logarithmic scales. The local least-squares objective is preserved.
+        sampler : SamplingPolicy, optional
+            Row-sampling configuration. ``None`` uses the full tensor or the
+            permanent observations selected by a sparse boolean mask.
+        solver : LeastSquaresSolver, optional
+            Local solver and its scaling and regularization settings. Defaults
+            to an unregularized solver with automatic column scaling.
+        convergence : ConvergencePolicy, optional
+            Complete-sweep stopping criteria and independent error-evaluation
+            budget. Defaults to ten sweeps. Sampled fits cache fixed uniform
+            evaluation entries and measure the current approximation on them
+            after every sweep.
+        generator : torch.Generator, optional
+            Generator used by random initialization and row sampling.
+            Its device
+            must match the source values.
+        collect_metrics : bool
+            Whether to record local solves, complete-sweep errors and timings.
+            When measured, the objective error of the returned approximation
+            is stored in ``metrics.errors``.
+        verbose : bool or int
+            Console verbosity from 0 (silent) to 3 (most detailed).
+
+        Returns
+        -------
+        TTDecomposition
+            Approximation with cores, metadata and optional metrics. Matrix and
+            Quantics sources select the corresponding result family.
+
+        Examples
+        --------
+        >>> tensor = torch.ones(2, 3, 2, dtype=torch.float64)
+        >>> result = tk.decompositions.TTALS(tensor).fit(rank=1)
+        >>> torch.allclose(result.contract_dense(), tensor)
+        True
+        """
+        phase = f'{self._topology.upper()}-ALS'
+        direction = 'forward' if self._topology == 'tr' else 'alternating'
+        self._validate_initial_format(initial_cores)
+        if not isinstance(orthogonalize, bool):
+            raise TypeError('`orthogonalize` should be bool type')
+        if not isinstance(renormalize, bool):
+            raise TypeError('`renormalize` should be bool type')
+        if not isinstance(collect_metrics, bool):
+            raise TypeError('`collect_metrics` should be bool type')
+        if (generator is not None) and \
+                not isinstance(generator, torch.Generator):
+            raise TypeError('`generator` should be torch.Generator or None')
+        if solver is None:
+            solver = LeastSquaresSolver()
+        elif not isinstance(solver, LeastSquaresSolver):
+            raise TypeError('`solver` should be LeastSquaresSolver type')
+        if convergence is None:
+            convergence = ConvergencePolicy()
+        elif not isinstance(convergence, ConvergencePolicy):
+            raise TypeError('`convergence` should be ConvergencePolicy type')
+        if sampler is not None:
+            if not isinstance(sampler, SamplingPolicy):
+                raise TypeError('`sampler` should be SamplingPolicy or None')
+            sampler.validate(self._topology)
+            if self._problem.observations is not None:
+                raise ValueError(
+                    '`sampler` cannot replace permanent observations')
+
+        verbosity = _normalize_verbosity(verbose)
+        collect_metrics = collect_metrics or bool(verbosity)
+        fit_observer = _resolve_observer(
+            verbosity, None) if verbosity else None
+        target = None
+        problem = self._problem
+        n_samples = None if sampler is None else sampler.n_samples
+        if problem.observations is not None:
+            sampling = 'observed'
+            runtime_reference = problem.observations.support_values
+        elif sampler is None:
+            sampling = 'exact'
+            target = self._exact_target()
+            runtime_reference = target
+        else:
+            sampling = sampler.method
+            problem = replace(problem, sampled=True)
+            runtime_reference = self._runtime_reference()
+        if not (runtime_reference.is_floating_point() or
+                runtime_reference.is_complex()):
+            raise TypeError('`source` should have floating or complex values')
+        if (generator is not None) and \
+                (torch.device(generator.device) != runtime_reference.device):
+            raise ValueError(
+                '`generator` and source values should share a device')
+        cores, fixed_sites = self._initial_cores(
+            target=runtime_reference, initial_cores=initial_cores, rank=rank,
+            fixed_cores=fixed_cores, generator=generator)
+        backend = self._make_backend(
+            problem, cores, target, solver, orthogonalize, fixed_sites,
+            renormalize, generator, sampler)
+        if fit_observer is not None:
+            fit_observer.emit(DecompositionEvent(
+                name='start', phase=phase, values={
+                    'sites': len(cores), 'in_dim': self.in_dim,
+                    'sampling': sampling, 'orthogonalize': orthogonalize,
+                    'max_sweeps': convergence.max_sweeps,
+                    'sweep_direction': direction,
+                }))
+        fitted = ALSSweepDriver().fit(
+            problem, backend, convergence, observer=fit_observer,
+            collect_metrics=collect_metrics, phase=phase,
+            sweep_direction=direction, generator=generator)
+        result_cores = (tuple(fitted.cores) if self._topology == 'tr' else
+                        _result_tt_cores(fitted.cores))
+        if self._out_device is not None:
+            result_cores = tuple(core.to(self._out_device)
+                                 for core in result_cores)
+        result = self._result_type(
+            cores=result_cores, metrics=fitted.metrics, metadata={
+                'algorithm': f'{self._topology}_als',
+                'initialization': (
+                    'random' if initial_cores is None else 'cores'),
+                'orthogonalize': orthogonalize, 'converged': fitted.converged,
+                'keep_best': convergence.keep_best,
+                'stop_reason': fitted.stop_reason, 'n_sweeps': fitted.n_sweeps,
+                'sweep_direction': direction,
+                'fixed_sites': list(fixed_sites),
+                'sampling': sampling, 'n_samples': n_samples,
+                'sampler': None if sampler is None else asdict(sampler),
+                'error_evaluation': problem.evaluation_info,
+                'solver': {'l2_reg': solver.l2_reg,
+                           'l2_reg_mode': solver.l2_reg_mode,
+                           'rcond': solver.rcond,
+                           'column_scaling': solver.column_scaling,
+                           'system_scaling': solver.system_scaling},
+                'exact_configurations': None if target is None
+                else target.numel(),
+            })
+        result = _result_from_source(result, self._source)
+        if fit_observer is not None:
+            _report_als_result(result, fit_observer, phase)
+        return result
+
+
+def tt_als(source: 'SourceLike',
+           rank: Optional[Union[int, Sequence[int]]] = None,
+           initial_cores: Optional[Union[TensorFormat1D,
+               Sequence[torch.Tensor]]] = None,
+           fixed_cores: Optional[Sequence[Optional[torch.Tensor]]] = None,
+           orthogonalize: bool = True,
+           renormalize: bool = True,
+           max_sweeps: int = 10,
+           atol: Optional[float] = None,
+           rtol: Optional[float] = None,
+           out_device: Optional[Union[str, torch.device]] = 'cpu',
+           generator: Optional[torch.Generator] = None,
+           collect_metrics: bool = False,
+           verbose: Union[bool, int] = 0,
+           *,
+           mask: Optional[Union[BaseSource, torch.Tensor]] = None,
+           weights: Optional[torch.Tensor] = None) -> 'TTDecomposition':
+    """
+    Approximates a finite tensor with one-site TT-ALS.
+
+    Returns a decomposition object. Use :class:`TTALS` and its :meth:`fit
+    <TTALS.fit>` method for sampled fits, customized local solvers or advanced
+    convergence criteria. Sweeps alternate forward and reverse; each
+    directional pass counts once toward ``max_sweeps``.
+
+    Parameters
+    ----------
+    source : BaseSource, TensorFormat1D, MPS, MPO or torch.Tensor
+        Finite tensor input, with shape and evaluation defined by the source.
+    rank : int or sequence of int, optional
+        One upper bound per internal link, or a shared bound. Random ranks
+        are clipped to feasible dimensions. Required without ``initial_cores``.
+    initial_cores : TensorFormat1D or sequence of torch.Tensor, optional
+        Initial approximation with matching topology, physical dimensions,
+        dtype and device. Its ranks must respect ``rank`` when provided.
+    fixed_cores : sequence of torch.Tensor or None, optional
+        One entry per site. Tensor entries replace the corresponding
+        initial core and remain bitwise unchanged throughout ALS.
+    orthogonalize : bool
+        Whether QR moves a factor into the immediate trainable neighbor
+        after each local solve. Defaults to ``True``. ``False`` replaces
+        cores directly. No factor is discarded if the receiver is
+        unavailable.
+    renormalize : bool
+        Whether cached environments remove global norms and retain their
+        logarithmic scales. The local least-squares objective is preserved.
+    max_sweeps : int
+        Positive maximum number of directional sweeps. Default is ``10``.
+    atol : float, optional
+        Stop when the objective residual norm is at most this value.
+        This is a norm tolerance, not a squared-error tolerance.
+    rtol : float, optional
+        Stop when the objective residual norm divided by the target norm
+        is at most this value. Both norms use the objective's weights.
+    out_device : str or torch.device, optional
+        Device where finalized cores are stored. The default is ``"cpu"``;
+        ``None`` keeps them on the computation device.
+    generator : torch.Generator, optional
+        Generator used by random initialization and row sampling. Its device
+        must match the source values.
+    collect_metrics : bool
+        Whether to record local solves, complete-sweep errors and timings.
+    verbose : bool or int
+        Console verbosity from 0 (silent) to 3 (most detailed).
+    mask : BaseSource or torch.Tensor, optional
+        Boolean tensor of participating entries. ``True`` participates;
+        ``False`` is missing. A sparse mask fixes its stored true entries.
+    weights : torch.Tensor, optional
+        Non-negative multiplicative residual weights with shape ``in_dim``
+        of the scalar problem; matrix input/output pairs are fused.
+
+    Returns
+    -------
+    TTDecomposition
+        Approximation with cores, metadata and optional metrics. Matrix and
+        Quantics sources select the corresponding result family.
+
+    Examples
+    --------
+    >>> tensor = torch.ones(2, 3, 2, dtype=torch.float64)
+    >>> result = tk.decompositions.tt_als(tensor, rank=1)
+    >>> torch.allclose(result.contract_dense(), tensor)
+    True
+    """
+    return TTALS(source, mask=mask, weights=weights, out_device=out_device
+    ).fit(
+        rank, initial_cores, fixed_cores, orthogonalize, renormalize,
+        convergence=ConvergencePolicy(
+            max_sweeps=max_sweeps, atol=atol, rtol=rtol),
+        generator=generator, collect_metrics=collect_metrics, verbose=verbose)
+
+
+__all__ = [
+    'TTALS',
+    'tt_als',
+]

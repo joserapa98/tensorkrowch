@@ -24,6 +24,7 @@ This script contains:
 """
 
 import copy
+import inspect
 import warnings
 from abc import abstractmethod, ABC
 from typing import (overload,
@@ -622,9 +623,24 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         return self._shape
 
     @property
-    def rank(self) -> int:
-        """Length of node's :attr:`shape`, that is, number of edges of the node."""
+    def ndim(self) -> int:
+        """Number of dimensions of the node."""
         return len(self._shape)
+
+    @property
+    def order(self) -> int:
+        """Order of the node, that is, its number of dimensions."""
+        return self.ndim
+
+    @property
+    def rank(self) -> int:
+        """Alias for :attr:`ndim` to be deprecated in future versions."""
+        warnings.warn(
+            '`rank` will be deprecated in future versions; '
+            'use `ndim` or `order` instead',
+            FutureWarning,
+            stacklevel=2)
+        return self.ndim
 
     @property
     def dtype(self) -> Optional[torch.dtype]:
@@ -978,7 +994,7 @@ class AbstractNode(ABC):  # MARK: AbstractNode
                 aux_shape = list(self._shape)
                 aux_shape[axis_num] = size
                 self._shape = Size(aux_shape)
-                correct_format_tensor = self._set_tensor_format(tensor[index])
+                correct_format_tensor = self._set_tensor_format(tensor[tuple(index)])
                 self._direct_set_tensor(correct_format_tensor)
 
             elif size > self._shape[axis_num]:
@@ -1007,7 +1023,7 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         """Returns axis' ``num`` given the :class:`Axis` or its ``name``."""
         if isinstance(axis, int):
             if axis < 0:
-                axis = axis % self.rank  # When indexing with -1, -2, ...
+                axis = axis % self.ndim  # When indexing with -1, -2, ...
             for ax in self._axes:
                 if axis == ax._num:
                     return ax._num
@@ -1308,7 +1324,7 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         that the sizes in all axes must match except for the batch axes, where
         sizes can be different.
         """
-        if len(tensor.shape) == self.rank:
+        if tensor.ndim == self.ndim:
             for i, dim in enumerate(tensor.shape):
                 edge = self.get_edge(i)
                 if not edge.is_batch() and (dim != edge.size()):
@@ -1333,7 +1349,7 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         -------
         torch.Tensor
         """
-        if len(tensor.shape) == self.rank:
+        if tensor.ndim == self.ndim:
             index = []
             for i, dim in enumerate(tensor.shape):
                 edge = self.get_edge(i)
@@ -1345,7 +1361,7 @@ class AbstractNode(ABC):  # MARK: AbstractNode
                 else:
                     raise ValueError(f'Cannot crop tensor if its size at axis {i}'
                                      ' is smaller than node\'s size')
-            return tensor[index]
+            return tensor[tuple(index)]
 
         else:
             raise ValueError('`tensor` should have the same number of'
@@ -1488,12 +1504,22 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         >>> torch.equal(node.tensor, torch.zeros(node.shape))
         True
         
-        >>> node.set_tensor(init_method='randn', mean=1., std=2., device='cuda')
-        >>> torch.equal(node.tensor, torch.zeros(node.shape, device='cuda'))
-        False
-        
-        >>> node.device
-        device(type='cuda', index=0)
+        Initialization on a CUDA device is also supported:
+
+        .. testsetup:: set_tensor_cuda
+
+            node = tk.Node(shape=(2, 3), axes_names=('left', 'right'))
+
+        .. doctest:: set_tensor_cuda
+            :skipif: not torch.cuda.is_available()
+
+            >>> node.set_tensor(init_method='randn', mean=1., std=2.,
+            ...                 device='cuda')
+            >>> torch.equal(node.tensor,
+            ...             torch.zeros(node.shape, device='cuda'))
+            False
+            >>> node.device.type
+            'cuda'
         
         >>> tensor = torch.randn(2, 3)
         >>> node.set_tensor(tensor)
@@ -1700,8 +1726,8 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         
         # When tracing network, node is recorded in inverse memory
         if address in net._inverse_memory:
-                if net._inverse_memory[address]['erase']:
-                    net._inverse_memory[address]['accessed'] += 1
+            if net._inverse_memory[address]['erase']:
+                net._inverse_memory[address]['accessed'] += 1
         else:
             # Node can only be erased if both itself and the node from which
             # it is taking the tensor information (node_ref) are resultant or
@@ -1770,6 +1796,28 @@ class AbstractNode(ABC):  # MARK: AbstractNode
                 for neighbour in self.neighbours():
                     neighbour.move_to_network(network=network, visited=visited)
 
+    def to(self, *args, **kwargs):
+        """
+        Equivalent to `torch.Tensor.to()
+        <https://docs.pytorch.org/docs/stable/generated/torch.Tensor.to.html>`_.
+        Unlike PyTorch, this method acts in-place and returns the same node.
+        If the node stores its own tensor, it transforms it. Otherwise, it
+        transforms the tensor in the node that stores it, thus transforming all
+        nodes that were accessing it.
+
+        Be careful: since this operation is in-place, all nodes that share the
+        same tensor will observe the change immediately.
+        """
+        # Get the actual node that holds the tensor data
+        node_ref = self.node_ref()
+        tensor = node_ref.tensor
+        if tensor is not None:
+            new_tensor = tensor.to(*args, **kwargs)
+            # Use _unrestricted_set_tensor to allow device/dtype change
+            # even for resultant nodes and handle ParamNode wrapping
+            node_ref._unrestricted_set_tensor(tensor=new_tensor)
+        return self
+
     @overload
     def __getitem__(self, key: slice) -> List['Edge']:
         pass
@@ -1809,14 +1857,14 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         Examples
         --------
         >>> node = tk.randn(shape=(2, 3), axes_names=('left', 'right'))
-        >>> node.tensor
+        >>> node.tensor  # doctest: +SKIP
         tensor([[-0.2799, -0.4383, -0.8387],
                 [ 1.6225, -0.3370, -1.2316]])
             
-        >>> node.sum()
+        >>> node.sum()  # doctest: +SKIP
         tensor(-1.5029)
         
-        >>> node.sum('left')
+        >>> node.sum('left')  # doctest: +SKIP
         tensor([ 1.3427, -0.7752, -2.0704])
         """
         axis_num = []
@@ -1851,14 +1899,14 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         Examples
         --------
         >>> node = tk.randn(shape=(2, 3), axes_names=('left', 'right'))
-        >>> node.tensor
+        >>> node.tensor  # doctest: +SKIP
         tensor([[ 1.4005, -0.0521, -1.2091],
                 [ 1.9844,  0.3513, -0.5920]])
             
-        >>> node.mean()
+        >>> node.mean()  # doctest: +SKIP
         tensor(0.3139)
         
-        >>> node.mean('left')
+        >>> node.mean('left')  # doctest: +SKIP
         tensor([ 1.6925,  0.1496, -0.9006])
         """
         axis_num = []
@@ -1893,14 +1941,14 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         Examples
         --------
         >>> node = tk.randn(shape=(2, 3), axes_names=('left', 'right'))
-        >>> node.tensor
+        >>> node.tensor  # doctest: +SKIP
         tensor([[ 0.2111, -0.9551, -0.7812],
                 [ 0.2254,  0.3381, -0.2461]])
             
-        >>> node.std()
+        >>> node.std()  # doctest: +SKIP
         tensor(0.5567)
         
-        >>> node.std('left')
+        >>> node.std('left')  # doctest: +SKIP
         tensor([0.0101, 0.9145, 0.3784])
         """
         axis_num = []
@@ -1943,14 +1991,14 @@ class AbstractNode(ABC):  # MARK: AbstractNode
         Examples
         --------
         >>> node = tk.randn(shape=(2, 3), axes_names=('left', 'right'))
-        >>> node.tensor
+        >>> node.tensor  # doctest: +SKIP
         tensor([[ 1.5570,  1.8441, -0.0743],
                 [ 0.4572,  0.7592,  0.6356]])
             
-        >>> node.norm()
+        >>> node.norm()  # doctest: +SKIP
         tensor(2.6495)
         
-        >>> node.norm(axis='left')
+        >>> node.norm(axis='left')  # doctest: +SKIP
         tensor([1.6227, 1.9942, 0.6399])
         """
         axis_num = []
@@ -2075,7 +2123,7 @@ class Node(AbstractNode):  # MARK: Node
     ...                init_method='randn',
     ...                mean=0.,
     ...                std=1.)
-    >>> node
+    >>> node  # doctest: +SKIP
     Node(
      	name: my_node
     	tensor:
@@ -2101,7 +2149,7 @@ class Node(AbstractNode):  # MARK: Node
     Also, one can use one of the :ref:`Initializers` to simplify:
     
     >>> node = tk.randn((2, 5, 2))
-    >>> node
+    >>> node  # doctest: +SKIP
     Node(
      	name: node
     	tensor:
@@ -2188,7 +2236,13 @@ class Node(AbstractNode):  # MARK: Node
         
         To overcome this issue, one should override ``nodeA``:
         
-        >>> nodeA = nodeA.parameterize()
+        .. testsetup:: node_parameterize_override
+
+            nodeA = tk.randn((2, 3))
+
+        .. doctest:: node_parameterize_override
+
+            >>> nodeA = nodeA.parameterize()
         """
         if set_param:
             new_node = ParamNode(shape=self.shape,
@@ -2401,7 +2455,7 @@ class ParamNode(AbstractNode):  # MARK: ParamNode
     ...                     init_method='randn',
     ...                     mean=0.,
     ...                     std=1.)
-    >>> node
+    >>> node  # doctest: +SKIP
     ParamNode(
      	name: my_paramnode
     	tensor:
@@ -2429,7 +2483,7 @@ class ParamNode(AbstractNode):  # MARK: ParamNode
     
     >>> node = tk.randn((2, 5, 2),
     ...                 param_node=True)
-    >>> node
+    >>> node  # doctest: +SKIP
     ParamNode(
      	name: paramnode
     	tensor:
@@ -2507,7 +2561,7 @@ class ParamNode(AbstractNode):  # MARK: ParamNode
         Examples
         --------
         >>> paramnode = tk.randn((2, 3), param_node=True)
-        >>> paramnode.tensor
+        >>> paramnode.tensor  # doctest: +SKIP
         Parameter containing:
         tensor([[-0.3340,  0.6811, -0.2866],
                 [ 1.3371,  1.4761,  0.6551]], requires_grad=True)
@@ -2604,7 +2658,13 @@ class ParamNode(AbstractNode):  # MARK: ParamNode
         
         To overcome this issue, one should override ``paramnodeA``:
         
-        >>> paramnodeA = paramnodeA.parameterize()
+        .. testsetup:: paramnode_parameterize_override
+
+            paramnodeA = tk.randn((2, 3), param_node=True)
+
+        .. doctest:: paramnode_parameterize_override
+
+            >>> paramnodeA = paramnodeA.parameterize(False)
         """
         if not set_param:
             new_node = Node(shape=self.shape,
@@ -2726,7 +2786,7 @@ class StackNode(Node):  # MARK: StackNode
     * Provide a sequence of nodes: if ``nodes`` are provided, their tensors will
       be stacked and stored in the ``StackNode``. It is necessary that all nodes
       are of the same class (:class:`Node` or :class:`ParamNode`), have the same
-      rank (although dimension of each leg can be different for different nodes;
+      order (although dimension of each leg can be different for different nodes;
       in which case smaller tensors are extended with 0's to match the dimensions
       of the largest tensor in the stack), same axes names (to ensure only the
       "same kind" of nodes are stacked), belong to the same network and have edges
@@ -2754,7 +2814,7 @@ class StackNode(Node):  # MARK: StackNode
     ----------
     nodes : list[AbstractNode] or tuple[AbstractNode], optional
         Sequence of nodes that are to be stacked. They should all be of the same
-        class (:class:`Node` or :class:`ParamNode`), have the same rank, same
+        class (:class:`Node` or :class:`ParamNode`), have the same order, same
         axes names and belong to the same network. They do not need to have equal
         shapes.
     axes_names : list[str], tuple[str], optional
@@ -2840,7 +2900,7 @@ class StackNode(Node):  # MARK: StackNode
                 if not isinstance(nodes[i], type(nodes[i + 1])):
                     raise TypeError('Cannot stack nodes of different types. Nodes '
                                     'must be either all Node or all ParamNode type')
-                if nodes[i].rank != nodes[i + 1].rank:
+                if nodes[i].ndim != nodes[i + 1].ndim:
                     raise ValueError(
                         'Cannot stack nodes with different number of edges')
 
@@ -2992,7 +3052,7 @@ class ParamStackNode(ParamNode):  # MARK: ParamStackNode
     ----------
     nodes : list[AbstractNode] or tuple[AbstractNode]
         Sequence of nodes that are to be stacked. They should all be of the same
-        class (:class:`Node` or :class:`ParamNode`), have the same rank, same
+        class (:class:`Node` or :class:`ParamNode`), have the same order, same
         axes names and belong to the same network. They do not need to have equal
         shapes.
     name : str, optional
@@ -3064,7 +3124,7 @@ class ParamStackNode(ParamNode):  # MARK: ParamStackNode
             if not isinstance(nodes[i], type(nodes[i + 1])):
                 raise TypeError('Cannot stack nodes of different types. Nodes '
                                 'must be either all Node or all ParamNode type')
-            if nodes[i].rank != nodes[i + 1].rank:
+            if nodes[i].ndim != nodes[i + 1].ndim:
                 raise ValueError(
                     'Cannot stack nodes with different number of edges')
 
@@ -4062,6 +4122,7 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
 
         # Lis of operations used to contract the TN
         self._seq_ops = []
+        self._contract_args = None
 
     # ----------
     # Properties
@@ -4291,11 +4352,19 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
         Disconnects node from all its neighbours and removes it from the network.
         To completely get rid of the node, do not forget to delete it:
         
-        >>> del node
+        .. testsetup:: delete_node_reference, replace_node_reference
+
+            node = tk.randn((2, 3))
+
+        .. doctest:: delete_node_reference
+
+            >>> del node
             
         or override it:
         
-        >>> node = node.copy()  # .copy() calls to .delete_node()
+        .. doctest:: replace_node_reference
+
+            >>> node = node.copy()
 
         Parameters
         ----------
@@ -4613,6 +4682,29 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
 
         return net
 
+    def to(self, *args, **kwargs):
+        """
+        Applies :meth:`AbstractNode.to` to all tensor-owning nodes in the
+        network. This can be used to change the device or dtype of every tensor
+        in the network, including tensors from ``resultant`` and ``virtual``
+        nodes. If several nodes share the same tensor, that tensor is
+        transformed only once and all the referencing nodes are updated
+        accordingly.
+
+        Unlike PyTorch's `nn.Module.to()
+        <https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html>_`,
+        this method acts in-place over the tensors stored in the tensor network
+        internal memory and returns the same network. Be careful when several
+        nodes share tensors, since the change is applied immediately to all of
+        them.
+        """
+        for node in list(self.nodes.values()):
+            # Avoid nodes that don't store their tensors not to repeat
+            # transforming nodes that have several other nodes accessing its tensor
+            if node._tensor_info['address'] is not None:
+                node.to(*args, **kwargs)
+        return self
+
     def set_data_nodes(self,
                        input_edges: List[Edge],
                        num_batch_edges: int) -> None:
@@ -4691,7 +4783,7 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
         >>> list(net.data_nodes.keys())
         ['data_0', 'data_1']
         
-        >>> net['data_0']
+        >>> net['data_0']  # doctest: +NORMALIZE_WHITESPACE
         Node(
             name: data_0
             tensor:
@@ -4888,6 +4980,7 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
         """
         self._traced = False
         self._seq_ops = []
+        self._contract_args = None
         self._inverse_memory = dict()
 
         if self._resultant_nodes or self._virtual_nodes:
@@ -4897,6 +4990,11 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
             aux_dict.update(self._virtual_nodes)
             for node in aux_dict.values():
                 if node._virtual and ('virtual_result' not in node._name):
+                    # TODO: Clear successors before skipping persistent virtual
+                    # nodes. Their cached operations can point to resultant nodes
+                    # deleted below, so a later contraction may reuse detached
+                    # children. Add regression coverage for user virtual nodes and
+                    # reserved virtual memories before changing this behaviour.
                     # Virtual nodes named "virtual_result" are nodes that are
                     # required in some situations during contraction, like
                     # ParamStackNodes
@@ -4985,6 +5083,13 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
         self(example, *args, **kwargs)
         self._traced = True
 
+    def _normalize_contract_args(self,
+                                 *args: Any,
+                                 **kwargs: Any) -> Dict[Text, Any]:
+        bound = inspect.signature(self.contract).bind(*args, **kwargs)
+        bound.apply_defaults()
+        return dict(bound.arguments)
+
     def contract(self) -> Node:
         """
         Contracts the whole tensor network returning a single :class:`Node`.
@@ -5056,10 +5161,20 @@ class TensorNetwork(nn.Module):  # MARK: TensorNetwork
             self.add_data(data=data)
 
         if not self._resultant_nodes:
+            self._contract_args = self._normalize_contract_args(*args, **kwargs)
             output = self.contract(*args, **kwargs)
             return output.tensor
 
         else:
+            contract_args = self._normalize_contract_args(*args, **kwargs)
+            if contract_args != self._contract_args:
+                warnings.warn(
+                    'Arguments of contract have changed. The tensor network '
+                    'has been reset, but not traced again. Consider calling '
+                    'trace if you want to keep the optimized contraction path')
+                self.reset()
+                return self.forward(data, *args, **kwargs)
+
             output = list(map(lambda op: self.operations[op[0]](*op[1]),
                               self._seq_ops))[-1]
 

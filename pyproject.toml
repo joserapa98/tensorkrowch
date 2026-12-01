@@ -57,7 +57,13 @@ readme = {file = "README.md", content-type = "text/markdown"}
 packages = [
     "tensorkrowch",
     "tensorkrowch.models",
-    "tensorkrowch.decompositions"
+    "tensorkrowch.formats",
+    "tensorkrowch.decompositions",
+    "tensorkrowch.decompositions.als",
+    "tensorkrowch.decompositions.ring",
+    "tensorkrowch.decompositions.sketching",
+    "tensorkrowch.decompositions.sources",
+    "tensorkrowch.decompositions.svd"
 ]
 
 

@@ -1,0 +1,1206 @@
+"""
+This script contains:
+
+    Classes:
+        * _SketchWeights
+        * SketchOperator
+        * CoreDeterminingSystem
+        * SampledSketch
+        * MarginalSketch
+        * TTStackSketch
+
+    Functions:
+        * _one_hot_ids
+        * _sample_states
+        * _sampled_blocks
+        * _structured_capability
+        * _validate_structured_batch_size
+        * _contract_support
+        * _gaussian
+        * _left_orthogonal
+        * _right_orthogonal
+"""
+
+from dataclasses import dataclass, field
+from math import prod, sqrt
+from typing import (Any,
+                    Callable,
+                    Mapping,
+                    Optional,
+                    Sequence,
+                    Tuple,
+                    Union)
+
+import torch
+
+from tensorkrowch.utils import _INTEGER_DTYPES
+
+from tensorkrowch.decompositions._utils import (_match_indices,
+                                                _normalize_rank,
+                                                _normalize_dims,
+                                                _ravel_indices,
+                                                _unravel_indices)
+from tensorkrowch.decompositions.als.solvers import LeastSquaresSolver
+from tensorkrowch.decompositions.metrics import DecompositionMetrics
+from tensorkrowch.decompositions.results import TTDecomposition
+from tensorkrowch.decompositions.sketching.phi import PhiOperator
+from tensorkrowch.decompositions.sketching.projections import RangeProjector
+from tensorkrowch.decompositions.sketching.sources import (SupportTensorSource,
+                                                           _iter_support)
+from tensorkrowch.decompositions.sources import (ConfigurationBatch,
+                                                 BaseSource)
+
+
+_Rank = Optional[Union[int, Sequence[int]]]
+
+
+def _one_hot_ids(ids: torch.Tensor,
+                 size: int,
+                 dtype: torch.dtype) -> torch.Tensor:
+    """Creates feature rows while mapping negative ``ids`` to zero."""
+    result = torch.zeros(
+        ids.shape[0], size, dtype=dtype, device=ids.device)
+    valid = ids >= 0
+    if torch.any(valid):
+        result[valid, ids[valid]] = 1
+    return result
+
+
+def _sample_states(values: torch.Tensor,
+                   maximum: Optional[int],
+                   generator: Optional[torch.Generator]) -> torch.Tensor:
+    """Selects sorted unique coordinate rows under an optional cap."""
+    states = torch.unique(values, dim=0, sorted=True)
+    if (maximum is None) or (states.shape[0] <= maximum):
+        return states
+    permutation = torch.randperm(
+        states.shape[0], generator=generator, device=states.device)[:maximum]
+    return states.index_select(0, permutation.sort().values)
+
+
+def _sampled_blocks(states: Sequence[torch.Tensor],
+                    in_dim: Sequence[int],
+                    dtype: torch.dtype,
+                    device: torch.device,
+                    *,
+                    right: bool = False) -> Tuple[torch.Tensor, ...]:
+    """Builds recursive one-hot blocks in prefix or suffix index order."""
+    blocks = []
+    for cut, current_states in enumerate(states):
+        if right:
+            site = cut + 1
+            old_states = current_states.new_empty(1, 0) \
+                if site == len(in_dim) - 1 else states[cut + 1]
+            current, previous = current_states[:, 0], current_states[:, 1:]
+        else:
+            site = cut
+            old_states = current_states.new_empty(1, 0) \
+                if site == 0 else states[cut - 1]
+            current, previous = current_states[:, -1], current_states[:, :-1]
+        positions = _match_indices(previous, old_states)
+        valid = positions >= 0
+        block = torch.zeros(
+            current_states.shape[0], in_dim[site], old_states.shape[0],
+            dtype=dtype, device=device)
+        rows = torch.arange(current_states.shape[0], device=device)[valid]
+        block[rows, current[valid], positions[valid]] = 1
+        blocks.append(block)
+    return tuple(blocks)
+
+
+def _structured_capability(source: BaseSource,
+                           name: str) -> Optional[Callable[..., Any]]:
+    """Returns one optional structured ``source`` kernel by capability."""
+    if not getattr(source, '_supports_tt_contractions', True):
+        return None
+    capability = getattr(source, name, None)
+    return capability if callable(capability) else None
+
+
+def _validate_structured_batch_size(batch_size: Optional[int]) -> None:
+    """Validates a generic batch option unused by direct contractions."""
+    if (batch_size is not None) and (
+            isinstance(batch_size, bool) or not isinstance(batch_size, int)):
+        raise TypeError('`batch_size` should be int type or None')
+    if (batch_size is not None) and (batch_size < 1):
+        raise ValueError('`batch_size` should be positive')
+
+
+@dataclass(frozen=True)
+class _SketchWeights:  # MARK: _SketchWeights
+    """
+    Evaluated left/right sketches and their corresponding recursive blocks.
+    """
+
+    # Left sketch values on the source support at each cut
+    left: Sequence[torch.Tensor]
+    # Right sketch values on the source support at each cut
+    right: Sequence[torch.Tensor]
+    # Recursive maps extending the left sketches
+    left_blocks: Sequence[torch.Tensor]
+    # Recursive maps extending the right sketches
+    right_blocks: Sequence[torch.Tensor]
+    # Per-entry scaling applied before support contraction
+    value_scale: torch.Tensor
+    # Measurements and metadata of sketch construction
+    diagnostics: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        left = tuple(self.left)
+        right = tuple(self.right)
+        blocks = tuple(self.left_blocks)
+        right_blocks = tuple(self.right_blocks)
+        if any(len(items) != len(left)
+               for items in (right, blocks, right_blocks)):
+            raise ValueError('Sketch weights should align on every TT cut')
+        if not isinstance(self.value_scale, torch.Tensor) or \
+                (self.value_scale.ndim != 1):
+            raise ValueError('`value_scale` should be a vector')
+        object.__setattr__(self, 'left', left)
+        object.__setattr__(self, 'right', right)
+        object.__setattr__(self, 'left_blocks', blocks)
+        object.__setattr__(self, 'right_blocks', right_blocks)
+        object.__setattr__(self, 'diagnostics', dict(self.diagnostics))
+
+
+class SketchOperator:  # MARK: SketchOperator
+    """Builds core-determining systems with recursive sketch contractions."""
+
+    # Source capabilities required for direct structured contractions.
+    _structured_methods = ()
+
+    def build(self, source: BaseSource, *, batch_size: Optional[int] = None,
+              generator: Optional[torch.Generator] = None
+              ) -> 'CoreDeterminingSystem':
+        """
+        Contracts a scalar source into Phi tensors and recursive maps.
+
+        Parameters
+        ----------
+        source : BaseSource
+            Finite scalar source; sparse absent entries are known zeros.
+        batch_size : int, optional
+            Maximum source evaluation batch size for support/grid traversal.
+        generator : torch.Generator, optional
+            Generator used by randomized sketch construction.
+        """
+        if not isinstance(source, BaseSource):
+            raise TypeError('`source` should inherit from BaseSource')
+        if tuple(source.out_shape) != ():
+            raise ValueError('TT-RS requires a scalar source')
+        if self._structured_methods and all(
+                _structured_capability(source, name) is not None
+                for name in self._structured_methods):
+            return self._build_structured(
+                source, batch_size=batch_size, generator=generator)
+        return _contract_support(
+            source, self, batch_size=batch_size, generator=generator)
+
+
+@dataclass(frozen=True)
+class CoreDeterminingSystem:  # MARK: CoreDeterminingSystem
+    r"""
+    Stores local TT-RS tensors and recursive sketches in both directions.
+
+    ``phi[k]`` has shape ``(left_size[k], in_dim[k], right_size[k])``.
+    ``left_blocks[k]`` maps the left sketch through site ``k`` to the next
+    left sketch. ``right_blocks[k]`` maps the right sketch through site
+    ``k + 1`` to the previous right sketch. The outer sketch sizes are one.
+    These recursive maps let :meth:`solve` start at any ``center``.
+
+    The local equations follow
+    `Generative modeling via tensor train sketching
+    <https://arxiv.org/abs/2202.11788>`_ (Hur, Hoskins, Lindsey,
+    Stoudenmire and Khoo, 2022), Algorithms 1--4. Centered solves and explicit
+    sparse support
+    are TensorKrowch extensions of that construction.
+
+    Parameters
+    ----------
+    phi : sequence of torch.Tensor
+        One three-axis local tensor per site.
+    left_blocks : sequence of torch.Tensor
+        One tensor per cut, with shape
+        ``(left_size[k + 1], in_dim[k], left_size[k])``.
+    right_blocks : sequence of torch.Tensor
+        One tensor per cut, with shape
+        ``(right_size[k], in_dim[k + 1], right_size[k + 1])``.
+    in_dim : sequence of int
+        Input dimension for each tensor axis.
+    operator : str
+        Name of the sketch operator used to build the system.
+    diagnostics : mapping, optional
+        Additional construction information, copied into the result metadata.
+    """
+
+    # One local three-axis tensor per physical site
+    phi: Sequence[torch.Tensor]
+    # Recursive maps between adjacent left sketch spaces
+    left_blocks: Sequence[torch.Tensor]
+    # Recursive maps between adjacent right sketch spaces
+    right_blocks: Sequence[torch.Tensor]
+    in_dim: Sequence[int]  # Input dimension at each physical site
+    operator: str  # Name of the sketch construction
+    # Construction measurements retained with the result
+    diagnostics: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        phi = tuple(self.phi)
+        left_blocks = tuple(self.left_blocks)
+        right_blocks = tuple(self.right_blocks)
+        in_dim = _normalize_dims(self.in_dim, 'in_dim')
+        if len(phi) != len(in_dim):
+            raise ValueError('`phi` should contain one tensor per site')
+        for name, blocks in (('left_blocks', left_blocks),
+                             ('right_blocks', right_blocks)):
+            if len(blocks) != len(in_dim) - 1:
+                raise ValueError(f'`{name}` should contain one block per cut')
+        for site, tensor in enumerate(phi):
+            if not isinstance(tensor, torch.Tensor) or (tensor.ndim != 3):
+                raise TypeError('`phi` should contain three-axis tensors')
+            if (min(tensor.shape) < 1) or (tensor.shape[1] != in_dim[site]):
+                raise ValueError('`phi` dimensions should match `in_dim`')
+            if not (tensor.is_floating_point() or tensor.is_complex()):
+                raise TypeError(
+                    '`phi` should contain floating or complex data')
+            if not torch.isfinite(tensor).all():
+                raise ValueError('`phi` should contain finite values')
+            if (tensor.dtype != phi[0].dtype) or \
+                    (tensor.device != phi[0].device):
+                raise ValueError('`phi` should share a device and dtype')
+        if (phi[0].shape[0] != 1) or (phi[-1].shape[-1] != 1):
+            raise ValueError('The outer sketch dimensions should be one')
+        for cut, (left, right) in enumerate(zip(left_blocks, right_blocks)):
+            expected = (
+                (left, (phi[cut + 1].shape[0], in_dim[cut],
+                        phi[cut].shape[0])),
+                (right, (phi[cut].shape[-1], in_dim[cut + 1],
+                         phi[cut + 1].shape[-1])))
+            for block, shape in expected:
+                if not isinstance(block, torch.Tensor):
+                    raise TypeError('Recursive blocks should be tensors')
+                if block.shape != shape:
+                    raise ValueError('Recursive block dimensions do not match')
+                if (block.dtype != phi[0].dtype) or \
+                        (block.device != phi[0].device):
+                    raise ValueError(
+                        'Recursive blocks and `phi` should share device/dtype')
+        object.__setattr__(self, 'phi', phi)
+        object.__setattr__(self, 'left_blocks', left_blocks)
+        object.__setattr__(self, 'right_blocks', right_blocks)
+        object.__setattr__(self, 'in_dim', in_dim)
+        object.__setattr__(self, 'diagnostics', dict(self.diagnostics))
+
+    def solve(self,
+              rank: _Rank = None,
+              *,
+              center: Optional[int] = None,
+              cutoff: Optional[float] = None,
+              atol: Optional[float] = None,
+              rtol: Optional[float] = None,
+              cum_percentage: Optional[float] = None,
+              transform: Optional[Callable] = None,
+              range_projector: Optional[RangeProjector] = None,
+              generator: Optional[torch.Generator] = None,
+              strict_system: bool = False,
+              collect_metrics: bool = False,
+              _on_core: Optional[Callable] = None) -> TTDecomposition:
+        """
+        Truncates local ranges and solves outward from ``center``.
+
+        Each cut is selected by one local SVD, with both directions treated
+        at the center. Singular values remain in the retained coefficients.
+        Least-squares alignment with the recursive sketches then produces
+        the TT cores. Ranks are neither padded nor rounded afterward.
+
+        Parameters
+        ----------
+        rank : int, sequence of int or None, optional
+            Maximum rank at each TT cut. A sequence contains ``n_sites - 1``
+            values. ``None`` discovers numerical ranks from the local SVDs.
+        center : int or None, optional
+            Initial site. ``None`` selects the middle site.
+        cutoff, atol, rtol, cum_percentage : float or None, optional
+            Truncation criteria passed to
+            :func:`tensorkrowch.utils.truncated_svd`.
+            With no rank or criterion, a numerical tolerance is used.
+        transform : callable or None, optional
+            Applied to each three-axis Phi before its SVDs. Returns a tensor
+            with the same shape; consistency between sites is the user's
+            responsibility.
+        range_projector : RangeProjector or None, optional
+            Complete range-projection strategy. ``None`` applies SVD directly.
+        generator : torch.Generator or None, optional
+            Generator used by a randomized range projector.
+        strict_system : bool, optional
+            Raises if a local alignment matrix lacks full column rank.
+        collect_metrics : bool, optional
+            Whether to collect truncation and local least-squares diagnostics.
+
+        Returns
+        -------
+        TTDecomposition
+            Tensor train containing the aligned cores and diagnostics.
+        """
+        n_sites = len(self.in_dim)
+        if center is None:
+            center = n_sites // 2
+        if isinstance(center, bool) or not isinstance(center, int):
+            raise TypeError('`center` should be int type or None')
+        if (center < 0) or (center >= n_sites):
+            raise ValueError('`center` should select a tensor site')
+        if not isinstance(strict_system, bool):
+            raise TypeError('`strict_system` should be bool type')
+        if not isinstance(collect_metrics, bool):
+            raise TypeError('`collect_metrics` should be bool type')
+        if (transform is not None) and not callable(transform):
+            raise TypeError('`transform` should be callable or None')
+        if (range_projector is not None) and not isinstance(
+                range_projector, RangeProjector):
+            raise TypeError(
+                '`range_projector` should implement RangeProjector')
+        if (generator is not None) and not isinstance(generator,
+                                                      torch.Generator):
+            raise TypeError('`generator` should be torch.Generator or None')
+        ranks = (None,) * (n_sites - 1) if rank is None else \
+            _normalize_rank(rank, n_sites - 1)
+        ranks = tuple(
+            min(prod(self.in_dim[:cut + 1]), prod(self.in_dim[cut + 1:]),
+                ranks[cut] if ranks[cut] is not None else
+                prod(self.in_dim))
+            for cut in range(n_sites - 1))
+        if (rank is None) and all(value is None for value in (
+                cutoff, atol, rtol, cum_percentage)):
+            scale = max(max(tensor.shape) for tensor in self.phi)
+            rtol = (scale * torch.finfo(self.phi[0].real.dtype).eps) ** 2
+        options = {'cutoff': cutoff, 'atol': atol, 'rtol': rtol,
+                   'cum_percentage': cum_percentage,
+                   'projector': range_projector, 'generator': generator,
+                   'collect_metrics': collect_metrics}
+        metrics = DecompositionMetrics()
+        bases = []
+        central = None
+
+        phis = []
+        dtype = self.phi[0].dtype
+        for tensor in self.phi:
+            if transform is not None:
+                transformed = transform(tensor)
+                if not isinstance(transformed, torch.Tensor):
+                    raise TypeError('`transform` should return a tensor')
+                if transformed.shape != tensor.shape:
+                    raise ValueError('`transform` should preserve Phi shape')
+                if transformed.device != tensor.device:
+                    raise ValueError('`transform` should preserve Phi device')
+                if not (transformed.is_floating_point() or
+                        transformed.is_complex()):
+                    raise TypeError(
+                        '`transform` should return floating or complex data')
+                if not torch.isfinite(transformed).all():
+                    raise ValueError('`transform` should return finite values')
+                tensor = transformed
+            dtype = torch.promote_types(dtype, tensor.dtype)
+            phis.append(tensor)
+
+        # Every non-boundary cut is determined by one outward-facing Phi.
+        for site, tensor in enumerate(phis):
+            tensor = tensor.to(dtype=dtype)
+            direction = 'center' if site == center else \
+                ('left' if site < center else 'right')
+            if (site != center) and (site in (0, n_sites - 1)):
+                prepared = PhiOperator.from_tensor(tensor)
+            else:
+                prepared = PhiOperator.from_tensor(tensor).truncate(
+                    direction,
+                    rank_left=1 if site == 0 else ranks[site - 1],
+                    rank_right=1 if site == n_sites - 1 else ranks[site],
+                    site=site, **options)
+            bases.append(prepared.coefficients)
+            metrics.truncations.extend(
+                record for record in prepared.truncations
+                if record.site < n_sites - 1)
+            metrics.range_projections.extend(prepared.projections)
+            if site == center:
+                central = prepared
+
+        # Unused outer factors belong in the center, since no branch restores
+        # them when the selected center is an endpoint (including one site).
+        central_core = central.coefficients
+        left_lift, right_lift = central.left_lift, central.right_lift
+        if center == 0:
+            central_core = torch.einsum('ab,bpc->apc', left_lift,
+                                        central_core)
+            left_lift = torch.ones_like(left_lift)
+        if center == n_sites - 1:
+            central_core = torch.einsum('apb,bc->apc', central_core,
+                                        right_lift)
+            right_lift = torch.ones_like(right_lift)
+        bases[center] = central_core
+        cores = [None] * n_sites
+        cores[center] = central_core
+        if _on_core is not None:
+            _on_core(center, central_core)
+        coefficient_ranks = [None] * n_sites
+        solver = LeastSquaresSolver()
+
+        def solve_local(matrix: torch.Tensor,
+                        target: torch.Tensor,
+                        site: int) -> torch.Tensor:
+            if strict_system or collect_metrics:
+                numerical_rank = int(torch.linalg.matrix_rank(
+                    matrix).detach().cpu().item())
+                coefficient_ranks[site] = numerical_rank
+                if strict_system and (numerical_rank < matrix.shape[1]):
+                    raise ValueError(
+                        'Core-determining matrix is rank deficient '
+                        f'at site {site}: rank={numerical_rank}/'
+                        f'{matrix.shape[1]}')
+            solution, record = solver.solve(matrix, target, site=site,
+                                            return_record=collect_metrics)
+            if collect_metrics:
+                metrics.local_solves.append(record)
+            return solution
+
+        # A center lifting factor maps the neighboring TT bond back to sketch
+        # coordinates. After one step, the next outward basis replaces it.
+        previous = torch.einsum('ab,bpc->apc', left_lift, central_core)
+        for site in range(center + 1, n_sites):
+            coefficient = torch.einsum(
+                'apb,bpc->ac', self.left_blocks[site - 1].to(dtype), previous)
+            target = bases[site]
+            solution = solve_local(
+                coefficient, target.reshape(target.shape[0], -1), site)
+            cores[site] = solution.reshape(
+                solution.shape[0], self.in_dim[site], target.shape[-1])
+            if _on_core is not None:
+                _on_core(site, cores[site])
+            previous = target
+
+        previous = torch.einsum('apb,bc->apc', central_core, right_lift)
+        for site in range(center - 1, -1, -1):
+            coefficient = torch.einsum(
+                'apb,mpb->am', previous, self.right_blocks[site].to(dtype))
+            target = bases[site]
+            solution = solve_local(
+                coefficient.mT,
+                target.reshape(-1, target.shape[-1]).mT, site).mT
+            cores[site] = solution.reshape(
+                target.shape[0], self.in_dim[site], solution.shape[-1])
+            if _on_core is not None:
+                _on_core(site, cores[site])
+            previous = target
+
+        metrics.truncations.sort(key=lambda record: record.site)
+        metrics.local_solves.sort(key=lambda record: record.site)
+        if n_sites == 1:
+            compact = [cores[0].reshape(self.in_dim[0])]
+        else:
+            compact = [cores[0].squeeze(0), *cores[1:-1],
+                       cores[-1].squeeze(-1)]
+        return TTDecomposition(
+            compact, metrics=metrics,
+            metadata={'algorithm': 'tt_rs', 'center': center,
+                      'sketch_operator': self.operator,
+                      'coefficient_ranks': coefficient_ranks
+                      if strict_system or collect_metrics else None,
+                      'system': dict(self.diagnostics)})
+
+
+def _contract_support(source: BaseSource, operator: SketchOperator,
+                      *,
+                      batch_size: Optional[int] = None,
+                      generator: Optional[torch.Generator] = None
+                      ) -> CoreDeterminingSystem:
+    """Builds all Phi tensors in support-linear memory when possible."""
+    if isinstance(source, SupportTensorSource):
+        batches = list(_iter_support(source, batch_size=batch_size))
+        if not batches:
+            raise ValueError(
+                'TT-RS cannot decompose an empty sparse support')
+        indices = torch.cat(
+            [batch.as_tensor() for batch, _ in batches], dim=0)
+        values = torch.cat([value for _, value in batches], dim=0)
+        source_path = 'support'
+    else:
+        axes = [
+            torch.arange(dimension, device=source.device)
+            for dimension in source.in_dim
+        ]
+        indices = torch.cartesian_prod(*axes).reshape(
+            -1, len(source.in_dim))
+        if batch_size is None:
+            batch_size = indices.shape[0]
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+            raise TypeError('`batch_size` should be int type or None')
+        if batch_size < 1:
+            raise ValueError('`batch_size` should be positive')
+        values = []
+        for start in range(0, indices.shape[0], batch_size):
+            values.append(source.evaluate(ConfigurationBatch(
+                indices[start:start + batch_size], kind='indices')))
+        values = torch.cat(values, dim=0)
+        source_path = 'enumerated_grid'
+    nonzero = values != 0
+    indices = indices[nonzero]
+    values = values[nonzero]
+    if not values.numel():
+        raise ValueError('TT-RS cannot decompose an empty sparse support')
+    weights = operator._weights(
+        indices,
+        source.in_dim,
+        values.dtype,
+        generator)
+    values = values * weights.value_scale.to(values.dtype)
+    phis = []
+    n_sites = len(source.in_dim)
+    for site, dimension in enumerate(source.in_dim):
+        left = values.new_ones(values.shape[0], 1) if site == 0 \
+            else weights.left[site - 1].to(values.dtype)
+        right = values.new_ones(values.shape[0], 1) \
+            if site == n_sites - 1 \
+            else weights.right[site].to(values.dtype)
+        contributions = values[:, None, None] * \
+            left[:, :, None] * right[:, None, :]
+        phi = values.new_zeros(
+            dimension, left.shape[1], right.shape[1])
+        phi.index_add_(0, indices[:, site], contributions)
+        phis.append(phi.permute(1, 0, 2))
+    return CoreDeterminingSystem(
+        phi=phis,
+        left_blocks=weights.left_blocks,
+        right_blocks=weights.right_blocks,
+        in_dim=source.in_dim,
+        operator=type(operator).__name__,
+        diagnostics={
+            'support_size': values.shape[0],
+            'source_path': source_path,
+            'left_dimensions': tuple(
+                item.shape[1] for item in weights.left),
+            'right_dimensions': tuple(item.shape[1]
+                                      for item in weights.right),
+            **weights.diagnostics,
+        })
+
+
+class SampledSketch(SketchOperator):  # MARK: SampledSketch
+    """
+    Recursive one-hot sketches induced by correlated configurations.
+
+    For a sparse source the default configurations are its non-zero support.
+    Prefix and suffix indicators select states from the same reference data.
+    Missing sparse entries contribute their known zero without evaluation.
+
+    Parameters
+    ----------
+    samples : torch.Tensor or None, optional
+        Reference index configurations with shape ``(batch, n_sites)``.
+        ``None`` uses the source support or all states for a format source.
+    sketch_size : int or None, optional
+        Maximum number of distinct prefix and suffix states at each cut.
+        ``None`` retains every reference state. For structured sources without
+        ``samples``, candidate states are enumerated before this selection;
+        excessively large enumerations raise an error requesting ``samples``.
+
+    Examples
+    --------
+    >>> source = tk.decompositions.DenseTensorSource(torch.ones(2, 3, 2))
+    >>> system = tk.decompositions.SampledSketch().build(source)
+    >>> result = system.solve(rank=1)
+    >>> torch.allclose(result.contract_dense(), torch.ones(2, 3, 2))
+    True
+    """
+
+    _structured_methods = ('left_envs', 'right_envs', 'local_phi')
+
+    def __init__(self,
+                 samples: Optional[torch.Tensor] = None,
+                 sketch_size: Optional[int] = None) -> None:
+        if (samples is not None) and (
+                not isinstance(samples, torch.Tensor) or (samples.ndim != 2) or
+                (samples.dtype not in _INTEGER_DTYPES)):
+            raise TypeError(
+                '`samples` should be a two-dimensional integer tensor')
+        if (samples is not None) and (min(samples.shape) < 1):
+            raise ValueError('`samples` should contain inputs and rows')
+        if (sketch_size is not None) and (
+                isinstance(sketch_size, bool) or
+                not isinstance(sketch_size, int)):
+            raise TypeError('`sketch_size` should be int type or None')
+        if (sketch_size is not None) and (sketch_size < 1):
+            raise ValueError('`sketch_size` should be positive')
+        self.samples = samples
+        self.sketch_size = sketch_size
+
+    def _build_structured(self, source: BaseSource,
+                          *,
+                          batch_size: Optional[int] = None,
+                          generator: Optional[torch.Generator] = None
+                          ) -> CoreDeterminingSystem:
+        _validate_structured_batch_size(batch_size)
+        dimensions = source.in_dim
+        device = source.device
+        if self.samples is None:
+            reference = None
+        else:
+            reference = self.samples.to(
+                device=device, dtype=torch.long)
+            if reference.shape[1] != len(dimensions):
+                raise ValueError('`samples` should contain one index per site')
+            for site, dimension in enumerate(dimensions):
+                if torch.any(reference[:, site] < 0) or \
+                        torch.any(reference[:, site] >= dimension):
+                    raise ValueError(
+                        f'`samples` are out of bounds at site {site}')
+
+        prefix_states = []
+        suffix_states = []
+        # Bound candidate-coordinate storage before any Cartesian enumeration.
+        if (reference is None) and (sum(
+                (cut + 1) * prod(dimensions[:cut + 1]) +
+                (len(dimensions) - cut - 1) * prod(dimensions[cut + 1:])
+                for cut in range(len(dimensions) - 1)) > 1_000_000):
+            raise ValueError(
+                'Implicit SampledSketch states are too large to enumerate; '
+                'provide explicit `samples`. `sketch_size` limits selected '
+                'states, not this enumeration')
+        for site in range(len(dimensions) - 1):
+            if reference is None:
+                prefix = _unravel_indices(torch.arange(
+                    prod(dimensions[:site + 1]), device=device),
+                    dimensions[:site + 1])
+                suffix = _unravel_indices(torch.arange(
+                    prod(dimensions[site + 1:]), device=device),
+                    dimensions[site + 1:])
+            else:
+                prefix = reference[:, :site + 1]
+                suffix = reference[:, site + 1:]
+            prefix_states.append(_sample_states(
+                prefix, self.sketch_size, generator))
+            suffix_states.append(_sample_states(
+                suffix, self.sketch_size, generator))
+
+        blocks = _sampled_blocks(
+            prefix_states, dimensions, source.dtype, device)
+        right_blocks = _sampled_blocks(
+            suffix_states, dimensions, source.dtype, device, right=True)
+
+        left_kernel = _structured_capability(
+            source, 'left_envs')
+        right_kernel = _structured_capability(
+            source, 'right_envs')
+        phi_kernel = _structured_capability(source, 'local_phi')
+        phis = []
+        for site in range(len(dimensions)):
+            left = left_kernel(torch.empty(
+                1, 0, dtype=torch.long, device=device)) if site == 0 else \
+                left_kernel(prefix_states[site - 1])
+            right = right_kernel(torch.empty(
+                1, 0, dtype=torch.long, device=device)) \
+                if site == len(dimensions) - 1 else right_kernel(
+                    suffix_states[site])
+            phis.append(phi_kernel(site, left, right))
+        return CoreDeterminingSystem(
+            phi=phis,
+            left_blocks=blocks,
+            right_blocks=right_blocks,
+            in_dim=dimensions,
+            operator=type(self).__name__,
+            diagnostics={
+                'source_path': 'structured_tt',
+                'structured_kernel': 'sampled_prefix_suffix',
+                'support_size': None,
+                'sampled_states': tuple(
+                    states.shape[0] for states in prefix_states),
+                'left_dimensions': tuple(
+                    states.shape[0] for states in prefix_states),
+                'right_dimensions': tuple(
+                    states.shape[0] for states in suffix_states),
+            })
+
+    def _weights(self,
+                 indices: torch.Tensor,
+                 in_dim: Sequence[int],
+                 dtype: torch.dtype,
+                 generator: Optional[torch.Generator]) -> _SketchWeights:
+        """Evaluates prefix/suffix indicators and their recursive maps."""
+        reference = indices if self.samples is None else self.samples.to(
+            device=indices.device, dtype=torch.long)
+        if reference.shape[1] != len(in_dim):
+            raise ValueError('`samples` should contain one index per site')
+        for site, dimension in enumerate(in_dim):
+            if torch.any(reference[:, site] < 0) or \
+                    torch.any(reference[:, site] >= dimension):
+                raise ValueError(f'`samples` are out of bounds at site {site}')
+
+        left = []
+        right = []
+        prefix_states = []
+        suffix_states = []
+        for cut in range(len(in_dim) - 1):
+            states = _sample_states(
+                reference[:, :cut + 1],
+                self.sketch_size, generator)
+            prefix_states.append(states)
+            coordinates = indices[:, :cut + 1]
+            left.append(_one_hot_ids(
+                _match_indices(coordinates, states), states.shape[0], dtype))
+
+            states = _sample_states(
+                reference[:, cut + 1:],
+                self.sketch_size, generator)
+            suffix_states.append(states)
+            coordinates = indices[:, cut + 1:]
+            right.append(_one_hot_ids(
+                _match_indices(coordinates, states), states.shape[0], dtype))
+
+        blocks = _sampled_blocks(
+            prefix_states, in_dim, dtype, indices.device)
+        right_blocks = _sampled_blocks(
+            suffix_states, in_dim, dtype, indices.device, right=True)
+        return _SketchWeights(
+            left, right, blocks, right_blocks,
+            torch.ones(indices.shape[0], device=indices.device, dtype=dtype),
+            diagnostics={'sampled_states': tuple(
+                states.shape[0] for states in prefix_states)})
+
+
+class MarginalSketch(SketchOperator):  # MARK: MarginalSketch
+    """
+    Marginal sketches that retain a local neighborhood at every cut.
+
+    With ``order=1``, this implements the neighbor-preserving sketches of
+    Section 5.1 of `Generative modeling via tensor train sketching
+    <https://arxiv.org/abs/2202.11788>`_ (Hur, Hoskins, Lindsey,
+    Stoudenmire and Khoo, 2022). Higher ``order`` values and an explicit
+    contraction ``factor``
+    are TensorKrowch extensions of the same recursive marginal structure.
+
+    Parameters
+    ----------
+    order : int, optional
+        Number of neighboring variables retained on each side of a cut.
+    factor : sequence of torch.Tensor or None, optional
+        One vector of shape ``(in_dim[k],)`` per site. Their product weights
+        source values before marginalization. ``None`` uses unweighted sums.
+
+    Examples
+    --------
+    >>> source = tk.decompositions.DenseTensorSource(torch.ones(2, 3, 2))
+    >>> system = tk.decompositions.MarginalSketch().build(source)
+    >>> result = system.solve(rank=1, center=1)
+    >>> torch.allclose(result.contract_dense(), torch.ones(2, 3, 2))
+    True
+    """
+
+    _structured_methods = ('marginal_phi',)
+
+    def __init__(self,
+                 order: int = 1,
+                 factor: Optional[Sequence[torch.Tensor]] = None) -> None:
+        if isinstance(order, bool) or not isinstance(order, int):
+            raise TypeError('`order` should be int type')
+        if order < 1:
+            raise ValueError('`order` should be positive')
+        if factor is not None:
+            factor = tuple(factor)
+            if not all(isinstance(value, torch.Tensor) and (value.ndim == 1)
+                       for value in factor):
+                raise TypeError('`factor` should contain vectors')
+        self.order = order
+        self.factor = factor
+
+    def _build_structured(self, source: BaseSource,
+                          *,
+                          batch_size: Optional[int] = None,
+                          generator: Optional[torch.Generator] = None
+                          ) -> CoreDeterminingSystem:
+        _validate_structured_batch_size(batch_size)
+        del generator
+        dimensions = source.in_dim
+        blocks = self._left_blocks(
+            dimensions, source.dtype, source.device)
+        phi_kernel = _structured_capability(source, 'marginal_phi')
+        phis = [
+            phi_kernel(site, self.order, self.factor)
+            for site in range(len(dimensions))
+        ]
+        return CoreDeterminingSystem(
+            phi=phis,
+            left_blocks=blocks,
+            right_blocks=self._right_blocks(
+                dimensions, source.dtype, source.device),
+            in_dim=dimensions,
+            operator=type(self).__name__,
+            diagnostics={
+                'source_path': 'structured_tt',
+                'structured_kernel': 'markov_marginal',
+                'support_size': None,
+                'marginal_order': self.order,
+                'weighted_marginal': self.factor is not None,
+                'left_dimensions': tuple(
+                    block.shape[0] for block in blocks),
+                'right_dimensions': tuple(
+                    prod(dimensions[site + 1:min(
+                        len(dimensions), site + 1 + self.order)])
+                    for site in range(len(dimensions) - 1)),
+            })
+
+    def _left_blocks(self,
+                     in_dim: Optional[Sequence[int]],
+                     dtype: Optional[torch.dtype],
+                     device: Optional[Union[str, torch.device]]
+                     ) -> Tuple[torch.Tensor, ...]:
+        """Constructs recursive Markov blocks independently of source rows."""
+        blocks = []
+        for site in range(len(in_dim) - 1):
+            left_start = max(0, site + 1 - self.order)
+            left_dim = in_dim[left_start:site + 1]
+            old_start = max(0, site - self.order)
+            old_dim = in_dim[old_start:site]
+            old_size = prod(old_dim) if old_dim else 1
+            new_size = prod(left_dim)
+            block = torch.zeros(
+                new_size, in_dim[site], old_size,
+                dtype=dtype, device=device)
+            old_ids = torch.arange(old_size, device=device)
+            for value in range(in_dim[site]):
+                if self.order == 1:
+                    new_ids = torch.full_like(old_ids, value)
+                else:
+                    tail_modulus = prod(old_dim[-(self.order - 1):]) \
+                        if old_dim else 1
+                    tail = torch.remainder(old_ids, tail_modulus)
+                    new_ids = tail * in_dim[site] + value
+                block[new_ids, value, old_ids] = 1
+            blocks.append(block)
+        return blocks
+
+    def _right_blocks(self,
+                      in_dim: Sequence[int],
+                      dtype: torch.dtype,
+                      device: torch.device) -> Tuple[torch.Tensor, ...]:
+        """Constructs suffix blocks in the original physical-axis order."""
+        blocks = []
+        for site in range(1, len(in_dim)):
+            new_dim = in_dim[site:min(len(in_dim), site + self.order)]
+            old_dim = in_dim[site + 1:min(
+                len(in_dim), site + 1 + self.order)]
+            old_size = prod(old_dim)
+            block = torch.zeros(
+                prod(new_dim), in_dim[site], old_size,
+                dtype=dtype, device=device)
+            old_ids = torch.arange(old_size, device=device)
+            retained_size = prod(new_dim[1:])
+            dropped_size = prod(old_dim[len(new_dim) - 1:])
+            head = torch.div(old_ids, dropped_size, rounding_mode='floor')
+            for value in range(in_dim[site]):
+                new_ids = value * retained_size + head
+                block[new_ids, value, old_ids] = 1
+            blocks.append(block)
+        return tuple(blocks)
+
+    def _weights(self,
+                 indices: torch.Tensor,
+                 in_dim: Optional[Sequence[int]],
+                 dtype: Optional[torch.dtype],
+                 generator: Optional[torch.Generator]) -> _SketchWeights:
+        del generator
+        if (self.factor is not None) and (len(self.factor) != len(in_dim)):
+            raise ValueError('`factor` should contain one vector per site')
+        scale = torch.ones(
+            indices.shape[0], dtype=dtype, device=indices.device)
+        if self.factor is not None:
+            for site, (factor, dimension) in enumerate(zip(
+                    self.factor, in_dim)):
+                if factor.shape != (dimension,):
+                    raise ValueError(
+                        f'`factor` at site {site} has an invalid shape')
+                scale = scale * factor.to(
+                    device=indices.device, dtype=dtype).index_select(
+                        0, indices[:, site])
+
+        left = []
+        right = []
+        blocks = self._left_blocks(in_dim, dtype, indices.device)
+        for site in range(len(in_dim) - 1):
+            left_start = max(0, site + 1 - self.order)
+            left_dim = in_dim[left_start:site + 1]
+            left_ids = _ravel_indices(
+                indices[:, left_start:site + 1], left_dim)
+            left.append(_one_hot_ids(left_ids, prod(left_dim), dtype))
+
+            right_stop = min(len(in_dim), site + 1 + self.order)
+            right_dim = in_dim[site + 1:right_stop]
+            right_ids = _ravel_indices(
+                indices[:, site + 1:right_stop], right_dim)
+            right.append(_one_hot_ids(right_ids, prod(right_dim), dtype))
+
+        return _SketchWeights(
+            left, right, blocks,
+            self._right_blocks(in_dim, dtype, indices.device), scale,
+            diagnostics={
+                'marginal_order': self.order,
+                'weighted_marginal': self.factor is not None,
+            })
+
+
+def _gaussian(shape: Sequence[int],
+              dtype: Optional[torch.dtype],
+              device: Optional[Union[str, torch.device]],
+              generator: Optional[torch.Generator],
+              scale: float) -> torch.Tensor:
+    """Draws real or complex Gaussian entries with explicit ``scale``."""
+    return torch.randn(
+        *shape, dtype=dtype, device=device, generator=generator) * scale
+
+
+def _left_orthogonal(core: torch.Tensor) -> torch.Tensor:
+    """Orthogonalizes the outgoing columns of one TT ``core``."""
+    matrix = core.reshape(-1, core.shape[-1])
+    if matrix.shape[0] >= matrix.shape[1]:
+        matrix = torch.linalg.qr(matrix, mode='reduced').Q
+    else:
+        matrix = torch.linalg.qr(matrix.T, mode='reduced').Q.T
+    return matrix.reshape(core.shape)
+
+
+def _right_orthogonal(core: torch.Tensor) -> torch.Tensor:
+    """Orthogonalizes the incoming rows of one TT ``core``."""
+    matrix = core.reshape(core.shape[0], -1)
+    if matrix.shape[1] >= matrix.shape[0]:
+        matrix = torch.linalg.qr(matrix.T, mode='reduced').Q.T
+    else:
+        matrix = torch.linalg.qr(matrix, mode='reduced').Q
+    return matrix.reshape(core.shape)
+
+
+class TTStackSketch(SketchOperator):  # MARK: TTStackSketch
+    """
+    Stack of Gaussian TT sketches with configurable size and internal rank.
+
+    ``stack_size`` is the number of TT sketches in each left or right stack.
+
+    ``tt_rank=1`` is the separable Khatri-Rao limit. ``stack_size=1`` is one
+    Gaussian TT projection with ``tt_rank`` output rows at every partial cut.
+    The full partial-sketch dimension is ``stack_size * tt_rank``. Setting
+    ``orthogonal=True`` selects a separately labelled orthogonalized variant;
+    it does not claim the iid-Gaussian guarantees of the default construction.
+
+    The random cores follow Definition 3.1 of `Linear-scaling Tensor Train
+    Sketching <https://arxiv.org/abs/2603.11009>`_ by Paul Cazeaux, Mi-Song
+    Dupuy and Rodrigo Figueroa Justiniano (2026). That paper establishes
+    embedding guarantees for the global TTStack map. Using its partial suffix
+    contractions inside TT-RS is an additional construction here, so the
+    operator separately verifies the recursive left blocks and right-sketch
+    dimensions required by :class:`CoreDeterminingSystem`.
+
+    Parameters
+    ----------
+    tt_rank : int, optional
+        Internal bond dimension of each random TT sketch.
+    stack_size : int, optional
+        Number of independent TT sketches in each left or right stack.
+    orthogonal : bool, optional
+        Whether to orthogonalize random cores toward their outgoing bond.
+
+    Examples
+    --------
+    >>> operator = tk.decompositions.TTStackSketch(tt_rank=2, stack_size=3)
+    >>> operator.tt_rank * operator.stack_size
+    6
+    """
+
+    _structured_methods = ('tt_sketch_phis',)
+
+    def __init__(self,
+                 tt_rank: int = 1,
+                 stack_size: int = 1,
+                 orthogonal: bool = False) -> None:
+        for name, value in (('tt_rank', tt_rank), ('stack_size', stack_size)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f'`{name}` should be int type')
+            if value < 1:
+                raise ValueError(f'`{name}` should be positive')
+        if not isinstance(orthogonal, bool):
+            raise TypeError('`orthogonal` should be bool type')
+        self.tt_rank = tt_rank
+        self.stack_size = stack_size
+        self.orthogonal = orthogonal
+
+    def _build_structured(self, source: BaseSource,
+                          *,
+                          batch_size: Optional[int] = None,
+                          generator: Optional[torch.Generator] = None
+                          ) -> CoreDeterminingSystem:
+        _validate_structured_batch_size(batch_size)
+        components = self._components(
+            source.in_dim,
+            source.dtype,
+            source.device,
+            generator)
+        left_cores, right_cores, blocks, right_blocks = components
+        phi_kernel = _structured_capability(source, 'tt_sketch_phis')
+        phis = phi_kernel(
+            left_cores, right_cores,
+            boundary_scale=1 / sqrt(self.stack_size))
+        feature_dim = self.tt_rank * self.stack_size
+        return CoreDeterminingSystem(
+            phi=phis,
+            left_blocks=blocks,
+            right_blocks=right_blocks,
+            in_dim=source.in_dim,
+            operator=type(self).__name__,
+            diagnostics={
+                'source_path': 'structured_tt',
+                'structured_kernel': 'tt_stack_double_layer',
+                'support_size': None,
+                'tt_rank': self.tt_rank,
+                'stack_size': self.stack_size,
+                'sketch_dimension': feature_dim,
+                'orthogonal': self.orthogonal,
+                'distribution': (
+                    'orthogonal_variant' if self.orthogonal
+                    else 'gaussian_tt_stack'),
+                'core_determining_gate': (
+                    'recursive_left_and_suffix_right'),
+                'left_dimensions': (feature_dim,) * (
+                    len(source.in_dim) - 1),
+                'right_dimensions': (feature_dim,) * (
+                    len(source.in_dim) - 1),
+            })
+
+    def _components(self,
+                    in_dim: Optional[Sequence[int]],
+                    dtype: Optional[torch.dtype],
+                    device: Optional[Union[str, torch.device]],
+                    generator: Optional[torch.Generator]) -> Any:
+        """Draws left/right TT stacks and both recursive block sequences."""
+        feature_dim = self.tt_rank * self.stack_size
+        scale = 1 / sqrt(self.tt_rank)
+        stack_scale = 1 / sqrt(self.stack_size)
+
+        left_cores = []
+        right_cores = []
+        for _ in range(self.stack_size):
+            left_sketch_cores = []
+            right_sketch_cores = []
+            for site, dimension in enumerate(in_dim):
+                left_rank = 1 if site == 0 else self.tt_rank
+                right_rank = 1 if site == len(in_dim) - 1 \
+                    else self.tt_rank
+                left_core = _gaussian(
+                    (left_rank, dimension, right_rank),
+                    dtype, device, generator, scale)
+                right_core = _gaussian(
+                    (left_rank, dimension, right_rank),
+                    dtype, device, generator, scale)
+                if self.orthogonal:
+                    left_core = _left_orthogonal(left_core)
+                    right_core = _right_orthogonal(right_core)
+                left_sketch_cores.append(left_core)
+                right_sketch_cores.append(right_core)
+            left_cores.append(tuple(left_sketch_cores))
+            right_cores.append(tuple(right_sketch_cores))
+
+        blocks = []
+        for site in range(len(in_dim) - 1):
+            block = torch.zeros(
+                feature_dim, in_dim[site],
+                1 if site == 0 else feature_dim,
+                dtype=dtype, device=device)
+            for stack_idx in range(self.stack_size):
+                core = left_cores[stack_idx][site]
+                start = stack_idx * self.tt_rank
+                if site == 0:
+                    block[start:start + self.tt_rank, :, 0] = \
+                        core[0].T * stack_scale
+                else:
+                    block[start:start + self.tt_rank, :,
+                          start:start + self.tt_rank] = core.permute(2, 1, 0)
+            blocks.append(block)
+        right_blocks = []
+        for site in range(1, len(in_dim)):
+            block = torch.zeros(
+                feature_dim, in_dim[site],
+                1 if site == len(in_dim) - 1 else feature_dim,
+                dtype=dtype, device=device)
+            for stack_idx in range(self.stack_size):
+                core = right_cores[stack_idx][site]
+                start = stack_idx * self.tt_rank
+                if site == len(in_dim) - 1:
+                    block[start:start + self.tt_rank, :, 0] = \
+                        core[:, :, 0] * stack_scale
+                else:
+                    block[start:start + self.tt_rank, :,
+                          start:start + self.tt_rank] = core
+            right_blocks.append(block)
+        return (tuple(left_cores), tuple(right_cores), tuple(blocks),
+                tuple(right_blocks))
+
+    def _weights(self,
+                 indices: torch.Tensor,
+                 in_dim: Optional[Sequence[int]],
+                 dtype: Optional[torch.dtype],
+                 generator: Optional[torch.Generator]) -> _SketchWeights:
+        feature_dim = self.tt_rank * self.stack_size
+        device = indices.device
+        stack_scale = 1 / sqrt(self.stack_size)
+        left_cores, right_cores, blocks, right_blocks = self._components(
+            in_dim, dtype, device, generator)
+
+        left = []
+        state = torch.ones(
+            indices.shape[0], self.stack_size, 1,
+            dtype=dtype, device=device)
+        for site in range(len(in_dim) - 1):
+            next_state = []
+            for stack_idx in range(self.stack_size):
+                core = left_cores[stack_idx][site]
+                selected = core[:, indices[:, site], :].permute(1, 0, 2)
+                value = torch.einsum(
+                    'nba,nb->na', selected, state[:, stack_idx])
+                if site == 0:
+                    value = value * stack_scale
+                next_state.append(value)
+            state = torch.stack(next_state, dim=1)
+            left.append(state.reshape(indices.shape[0], feature_dim))
+
+        right = [None] * (len(in_dim) - 1)
+        state = torch.ones(
+            indices.shape[0], self.stack_size, 1,
+            dtype=dtype, device=device)
+        for site in range(len(in_dim) - 1, 0, -1):
+            next_state = []
+            for stack_idx in range(self.stack_size):
+                core = right_cores[stack_idx][site]
+                selected = core[:, indices[:, site], :].permute(1, 0, 2)
+                value = torch.einsum(
+                    'nba,na->nb', selected, state[:, stack_idx])
+                if site == len(in_dim) - 1:
+                    value = value * stack_scale
+                next_state.append(value)
+            state = torch.stack(next_state, dim=1)
+            right[site - 1] = state.reshape(indices.shape[0], feature_dim)
+
+        return _SketchWeights(
+            left, right, blocks, right_blocks,
+            torch.ones(indices.shape[0], dtype=dtype, device=device),
+            diagnostics={
+                'tt_rank': self.tt_rank,
+                'stack_size': self.stack_size,
+                'sketch_dimension': feature_dim,
+                'orthogonal': self.orthogonal,
+                'distribution': (
+                    'orthogonal_variant' if self.orthogonal
+                    else 'gaussian_tt_stack'),
+                'core_determining_gate': 'recursive_left_and_suffix_right',
+            })
+
+
+__all__ = [
+    'SketchOperator',
+    'CoreDeterminingSystem',
+    'SampledSketch',
+    'MarginalSketch',
+    'TTStackSketch',
+]

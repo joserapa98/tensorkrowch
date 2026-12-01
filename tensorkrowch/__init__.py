@@ -8,6 +8,13 @@ Tensor Networks with PyTorch
 # Version
 __version__ = '1.1.6'
 
+# Runtime configuration
+import tensorkrowch.formats as formats
+import tensorkrowch.config as config
+from tensorkrowch.config import (get_svd_method, set_svd_method,
+                                get_svd_refinement, set_svd_refinement,
+                                svd_method)
+
 # Network components
 from tensorkrowch.components import Axis
 from tensorkrowch.components import AbstractNode, Node, ParamNode
@@ -37,6 +44,8 @@ from tensorkrowch.operations import (permute, permute_, tprod, mul, div, add,
                                      sub, renormalize, conj)
 from tensorkrowch.operations import (split, split_, contract_edges,
                                      contract_between, contract_between_,
+                                     merge_edges, merge_edges_,
+                                     split_edge, split_edge_,
                                      stack, unbind, einsum, stacked_einsum)
 
 # Models

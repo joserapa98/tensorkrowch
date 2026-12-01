@@ -398,7 +398,9 @@ class ALSSweepDriver:  # MARK: ALSSweepDriver
 
 def _report_als_result(result: 'TensorDecomposition',
                        observer: DecompositionObserver,
-                       phase: str) -> None:
+                       phase: str,
+                       *,
+                       cores: Optional[Sequence[torch.Tensor]] = None) -> None:
     """Reports the final approximation after its cores have been finalized."""
     values = {
         'rank': result.rank,
@@ -417,7 +419,7 @@ def _report_als_result(result: 'TensorDecomposition',
                       relative_error=record.relative)
     observer.emit(DecompositionEvent(
         name='summary', phase=phase, values=values))
-    for site, core in enumerate(result.cores):
+    for site, core in enumerate(result.cores if cores is None else cores):
         observer.emit(DecompositionEvent(
             name='core', phase=phase, level=3, site=site,
             values={'shape': tuple(core.shape), 'tensor': core}))

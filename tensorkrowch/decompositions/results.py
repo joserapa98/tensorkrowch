@@ -19,6 +19,7 @@ from tensorkrowch.formats import (TensorFormat, TensorFormat1D,
                                   TT, TR, TTM, TRM,
                                   QTT, QTR, QTTM, QTRM)
 from tensorkrowch.formats.formats1d import _restore_cores
+from tensorkrowch.formats.formats2d import TensorGrid
 
 from tensorkrowch.decompositions.metrics import (DecompositionMetrics,
                                                  ErrorRecord)
@@ -76,13 +77,19 @@ class TensorDecomposition:  # MARK: TensorDecomposition
                  metadata: Optional[Dict[str, Any]] = None,
                  n_batches: int = 0,
                  **kwargs) -> None:
+        self._set_diagnostics(metrics, metadata)
+        super().__init__(cores, n_batches=n_batches, **kwargs)
+
+    def _set_diagnostics(self,
+                         metrics: Optional[DecompositionMetrics],
+                         metadata: Optional[Dict[str, Any]]) -> None:
+        """Stores the historical metrics and metadata."""
         self.metrics = DecompositionMetrics() if metrics is None else metrics
         self.metadata = {} if metadata is None else metadata
         if not isinstance(self.metrics, DecompositionMetrics):
             raise TypeError('`metrics` should be DecompositionMetrics type')
         if not isinstance(self.metadata, dict):
             raise TypeError('`metadata` should be dict type')
-        super().__init__(cores, n_batches=n_batches, **kwargs)
 
     def as_info(self) -> Dict[str, Any]:
         """
@@ -176,9 +183,10 @@ class TensorDecomposition:  # MARK: TensorDecomposition
         """
         Returns the numerical format without decomposition diagnostics.
 
-        Cores, bond factors, Vidal information, vector orientation and the
-        orthogonality center are preserved. Quantics results also retain their
-        layouts and coordinate maps. ``metrics`` and ``metadata`` are omitted.
+        Cores and explicit diagonal factors are preserved. One-dimensional
+        formats also retain Vidal information, vector orientation and the
+        orthogonality center. Quantics results retain their layouts and
+        coordinate maps. ``metrics`` and ``metadata`` are omitted.
 
         Core and bond containers are independent, but tensors are reused
         without cloning or detaching them. Replacing cores or bonds affects
@@ -188,8 +196,8 @@ class TensorDecomposition:  # MARK: TensorDecomposition
 
         Returns
         -------
-        TensorFormat1D
-            Corresponding ``TT``, ``TR``, ``TTM``, ``TRM`` or Quantics format.
+        TensorFormat
+            The numerical format corresponding to the result.
 
         Examples
         --------
@@ -204,7 +212,7 @@ class TensorDecomposition:  # MARK: TensorDecomposition
         """
         kwargs = {name: getattr(self, name) for name in self._format_parameters}
         format = self._format_type(self.cores, **kwargs)
-        if self._bonds is not None:
+        if isinstance(self, TensorFormat1D) and (self._bonds is not None):
             format._bonds = self._bonds._map_tensors(
                 lambda tensor: tensor, format._on_bonds_changed)
 
@@ -254,6 +262,42 @@ class TTDecomposition(TensorDecomposition, TT):  # MARK: TTDecomposition
     """
 
     _format_type = TT
+
+
+class TGDecomposition(TensorDecomposition, TensorGrid):  # MARK: TGDecomposition
+    """
+    :class:`~tensorkrowch.formats.TensorGrid` with decomposition diagnostics.
+
+    Parameters
+    ----------
+    cores : sequence of sequence of torch.Tensor
+        Grid of cores in row-major order, in the TensorGrid layout.
+    metrics : DecompositionMetrics, optional
+        Historical fit records. Defaults to a new empty collection.
+    metadata : dict, optional
+        Algorithm configuration. Defaults to a new empty dictionary.
+    factors : tuple, optional
+        Horizontal and vertical grids of diagonal factors, as for
+        :class:`~tensorkrowch.formats.TensorGrid`.
+
+    Examples
+    --------
+    >>> result = tk.decompositions.TGDecomposition([[torch.tensor([1., 2.])]])
+    >>> result.to_format().contract_dense()
+    tensor([1., 2.])
+    """
+
+    _format_type = TensorGrid
+    _format_parameters = ('factors',)
+
+    def __init__(self,
+                 cores: Sequence[Sequence[torch.Tensor]],
+                 metrics: Optional[DecompositionMetrics] = None,
+                 metadata: Optional[Dict[str, Any]] = None,
+                 *,
+                 factors: Optional[Sequence] = None) -> None:
+        self._set_diagnostics(metrics, metadata)
+        TensorGrid.__init__(self, cores, factors=factors)
 
 
 class TRDecomposition(TensorDecomposition, TR):  # MARK: TRDecomposition

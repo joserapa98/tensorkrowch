@@ -21,6 +21,12 @@ TensorFormat1D
     :members:
 
 
+TensorFormat2D
+^^^^^^^^^^^^^^
+.. autoclass:: TensorFormat2D
+    :members:
+
+
 Vector and matrix formats
 -------------------------
 
@@ -47,6 +53,20 @@ TRM
 .. autoclass:: TRM
     :members:
     :inherited-members: TensorFormat1D
+
+
+TensorGrid
+^^^^^^^^^^
+.. autoclass:: TensorGrid
+    :members:
+
+.. autoclass:: TensorGridMatrix
+
+.. autoclass:: BoundaryTTInfo
+
+.. autoclass:: BoundaryTruncation
+
+.. autoclass:: VidalCanonicalInfo
 
 
 Layouts and coordinate maps

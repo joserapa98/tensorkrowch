@@ -54,9 +54,14 @@ SVD engines and functions
 .. autoclass:: TRMSVD
    :members: fit
 
+.. autoclass:: TGSVD
+   :members: fit
+
 .. autofunction:: tt_svd
 
 .. autofunction:: tr_svd
+
+.. autofunction:: tg_svd
 
 .. autofunction:: ttm_svd
 
@@ -83,9 +88,14 @@ ALS engines and policies
 .. autoclass:: TRALS
    :members: fit
 
+.. autoclass:: TGALS
+   :members: fit
+
 .. autofunction:: tt_als
 
 .. autofunction:: tr_als
+
+.. autofunction:: tg_als
 
 .. autoclass:: ConvergencePolicy
    :members:
@@ -216,6 +226,9 @@ Sketching engines and functions
 .. autoclass:: TRRSS
    :members: fit
 
+.. autoclass:: TGRSS
+   :members: fit
+
 .. autoclass:: TTRS
    :members: fit
 
@@ -223,11 +236,25 @@ Sketching engines and functions
 
 .. autofunction:: tr_rss
 
+.. autofunction:: tg_rss
+
 .. autofunction:: tt_rs
 
 .. autofunction:: qtt_rss
 
 .. autofunction:: qtr_rss
+
+Grid-opening strategies
+-----------------------
+
+.. autoclass:: GridOpener
+   :members:
+
+.. autoclass:: ALSGridOpener
+   :members:
+
+.. autoclass:: CallableGridOpener
+   :members:
 
 Sketching fitters, projectors and operators
 -------------------------------------------
@@ -292,6 +319,8 @@ Results and diagnostics
 .. autoclass:: TTDecomposition
 
 .. autoclass:: TRDecomposition
+
+.. autoclass:: TGDecomposition
 
 .. autoclass:: TTMDecomposition
 

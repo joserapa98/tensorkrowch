@@ -58,9 +58,15 @@ from tensorkrowch.formats.bonds import BondFactors1D, VidalGauge
 from tensorkrowch.formats.formats1d import (TensorFormat1D,
                                             TT, TR, TTM, TRM,
                                             split_block)
+from tensorkrowch.formats.formats2d import (BoundaryTTInfo,
+                                            BoundaryTruncation,
+                                            TensorFormat2D,
+                                            TensorGrid,
+                                            TensorGridMatrix)
 from tensorkrowch.formats.orbits import (GaugeOrbit,
                                          TensorRingOrbit,
-                                         MinimalCanonicalInfo)
+                                         MinimalCanonicalInfo,
+                                         VidalCanonicalInfo)
 from tensorkrowch.formats.quantics import QTT, QTR, QTTM, QTRM
 from tensorkrowch.formats.quantization import (QuantizedLayout,
                                                CoordinateMap,
@@ -72,12 +78,15 @@ from tensorkrowch.formats.quantization import (QuantizedLayout,
 __all__ = [
     'TensorFormat',
     'TensorFormat1D',
+    'TensorFormat2D',
     'SampleError',
 
     'TT',
     'TR',
     'TTM',
     'TRM',
+    'TensorGrid',
+    'TensorGridMatrix',
     'QTT',
     'QTR',
     'QTTM',
@@ -86,6 +95,8 @@ __all__ = [
     'BondFactors1D',
     'VidalGauge',
     'RoundingInfo',
+    'BoundaryTTInfo',
+    'BoundaryTruncation',
 
     'BlockLayout',
     'SplitBlock',
@@ -94,6 +105,7 @@ __all__ = [
     'GaugeOrbit',
     'TensorRingOrbit',
     'MinimalCanonicalInfo',
+    'VidalCanonicalInfo',
 
     'QuantizedLayout',
     'CoordinateMap',

@@ -9,6 +9,8 @@ Public engine hierarchy:
     TRSVD
         └─ TRMSVD
 
+    TGSVD
+
 :class:`TTSVD` performs successive open-chain SVD cuts. :class:`TRSVD` first
 splits an interior bipartition into two blocks and then uses the TT-SVD
 numerical routines to decompose both subchains with their boundary ranks
@@ -20,6 +22,9 @@ restrict their inputs to matrix sources. Matrix dimensions and ordering
 belong to the source; each local input/output pair is fused for the numerical
 algorithm and restored in the resulting matrix cores. The general engines
 also accept matrix sources and infer the corresponding result type.
+
+For a :class:`~tensorkrowch.formats.TensorGrid`, :class:`TGSVD` uses a
+row-major frontier or two levels of TT-SVD over and within columns.
 
 Input preparation at engine construction:
 
@@ -127,6 +132,7 @@ Shared internal infrastructure:
         Constructs the vector/matrix/Quantics result with source information.
 """
 
+from tensorkrowch.decompositions.svd.tg import TGSVD, tg_svd
 from tensorkrowch.decompositions.svd.tt import (TTSVD, tt_svd, qtt_svd,
                                                 vec_to_mps)
 from tensorkrowch.decompositions.svd.tr import TRSVD, tr_svd, qtr_svd
@@ -137,6 +143,8 @@ from tensorkrowch.decompositions.svd.trm import TRMSVD, trm_svd, qtrm_svd
 
 __all__ = [
     'TTSVD',
+    'TGSVD',
+    'tg_svd',
     'TRSVD',
     'TTMSVD',
     'TRMSVD',

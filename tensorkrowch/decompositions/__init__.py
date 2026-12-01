@@ -9,24 +9,24 @@ Tensor decomposition algorithms and their numerical results.
         * as_tensor_source
 
     Algorithms:
-        * TTSVD, TRSVD, TTMSVD, TRMSVD
-        * tt_svd, tr_svd, ttm_svd, trm_svd
+        * TTSVD, TRSVD, TGSVD, TTMSVD, TRMSVD
+        * tt_svd, tr_svd, tg_svd, ttm_svd, trm_svd
         * qtt_svd, qtr_svd, qttm_svd, qtrm_svd
-        * TTALS, TRALS
-        * tt_als, tr_als
+        * TTALS, TRALS, TGALS
+        * tt_als, tr_als, tg_als
         * TT2TR, BLOSTR, BLOSTRSVD
         * tt2tr, tr_blostr, tr_blostr_svd
-        * TTRSS, TRRSS, TTRS
-        * tt_rss, tr_rss, tt_rs
+        * TTRSS, TRRSS, TGRSS, TTRS
+        * tt_rss, tr_rss, tg_rss, tt_rs
         * qtt_rss, qtr_rss
 
     Configurable strategies:
         * ConvergencePolicy, SamplingPolicy, LeastSquaresSolver
-        * LoopOpener, GaugeRecursion
+        * LoopOpener, GridOpener, GaugeRecursion
         * InputFitter, RangeProjector, SketchOperator
 
     Results:
-        * TTDecomposition, TRDecomposition
+        * TTDecomposition, TRDecomposition, TGDecomposition
         * TTMDecomposition, TRMDecomposition
         * QTTDecomposition, QTRDecomposition
         * QTTMDecomposition, QTRMDecomposition
@@ -54,6 +54,7 @@ from tensorkrowch.decompositions.als import (ALSProblem,
                                              RowSampler,
                                              SampleBatch,
                                              SamplingPolicy,
+                                             TGALS,
                                              TRALS,
                                              TRExactLeverageRows,
                                              TRProductLeverageRows,
@@ -62,6 +63,7 @@ from tensorkrowch.decompositions.als import (ALSProblem,
                                              TTEnvironmentCache,
                                              TTLeverageRows,
                                              UniformRows,
+                                             tg_als,
                                              tr_als,
                                              tt_als)
 from tensorkrowch.decompositions.kernels import gaussian_kernel
@@ -84,7 +86,8 @@ from tensorkrowch.decompositions.results import (QTRDecomposition,
                                                  TRMDecomposition,
                                                  TTDecomposition,
                                                  TTMDecomposition,
-                                                 TensorDecomposition)
+                                                 TensorDecomposition,
+                                                 TGDecomposition)
 from tensorkrowch.decompositions.ring import (ALSLoopOpener,
                                               AdjointGaugeRecursion,
                                               BLOSTR,
@@ -105,10 +108,13 @@ from tensorkrowch.decompositions.ring import (ALSLoopOpener,
                                               tr_blostr,
                                               tr_blostr_svd,
                                               tt2tr)
-from tensorkrowch.decompositions.sketching import (BasisFitter,
+from tensorkrowch.decompositions.sketching import (ALSGridOpener,
+                                                   BasisFitter,
+                                                   CallableGridOpener,
                                                    ConfigurationMap,
                                                    CoreDeterminingSystem,
                                                    FixedEmbeddingFitter,
+                                                   GridOpener,
                                                    IdentityRangeProjector,
                                                    InputFitter,
                                                    MarginalSketch,
@@ -118,6 +124,7 @@ from tensorkrowch.decompositions.sketching import (BasisFitter,
                                                    RecursiveSketching,
                                                    SampledSketch,
                                                    SketchOperator,
+                                                   TGRSS,
                                                    TRRSS,
                                                    TTRS,
                                                    TTRSS,
@@ -125,6 +132,7 @@ from tensorkrowch.decompositions.sketching import (BasisFitter,
                                                    TrainableEmbeddingFitter,
                                                    qtr_rss,
                                                    qtt_rss,
+                                                   tg_rss,
                                                    tr_rss,
                                                    tt_rs,
                                                    tt_rss)
@@ -137,7 +145,9 @@ from tensorkrowch.decompositions.sources import (BaseSource,
                                                  as_tensor_source)
 from tensorkrowch.decompositions.sources.callable import CallableSource
 from tensorkrowch.decompositions.sources.quantics import CallableQuanticsSource
-from tensorkrowch.decompositions.svd import (TRMSVD,
+from tensorkrowch.decompositions.svd import (TGSVD,
+                                             tg_svd,
+                                             TRMSVD,
                                              TRSVD,
                                              TTMSVD,
                                              TTSVD,
@@ -155,6 +165,7 @@ from tensorkrowch.decompositions.svd.ttm import mat_to_mpo
 
 __all__ = [
     'TensorDecomposition',
+    'TGDecomposition',
     'TTDecomposition',
     'TRDecomposition',
     'TTMDecomposition',
@@ -220,11 +231,15 @@ __all__ = [
     'TRSegmentEnvironmentCache',
     'ConvergencePolicy',
     'ALSSweepDriver',
+    'TGALS',
+    'tg_als',
     'TTALS',
     'tt_als',
     'TRALS',
     'tr_als',
     'TTSVD',
+    'TGSVD',
+    'tg_svd',
     'TTMSVD',
     'TRSVD',
     'TRMSVD',
@@ -262,4 +277,9 @@ __all__ = [
     'qtr_rss',
     'TRRSS',
     'tr_rss',
+    'TGRSS',
+    'tg_rss',
+    'GridOpener',
+    'ALSGridOpener',
+    'CallableGridOpener',
 ]

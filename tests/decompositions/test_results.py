@@ -1078,3 +1078,20 @@ def test_to_format_preserves_explicit_nonuniform_grid(name):
         actual = format.evaluate_coordinates(grid[:, None])
         expected = result.evaluate_coordinates(grid[:, None])
     torch.testing.assert_close(actual, expected)
+
+
+def test_grid_result_to_format_preserves_factors():
+    left = torch.eye(2, dtype=torch.float64)
+    right = left.clone()
+    diagonal = torch.tensor([2., 3.], dtype=torch.float64)
+    result = tk.decompositions.TGDecomposition(
+        [[left, right]], factors=(((diagonal,),), ()),
+        metadata={'algorithm': 'manual'})
+    format = result.to_format()
+
+    assert type(format) is tk.formats.TensorGrid
+    assert format.factors[0][0][0] is diagonal
+    assert format.cores[0][0] is left
+    torch.testing.assert_close(format.contract_dense(), diagonal.diag())
+    assert result.as_info()['rank'] == (((2,),), ())
+    assert result.as_info()['metadata'] == {'algorithm': 'manual'}

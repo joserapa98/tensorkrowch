@@ -1,5 +1,5 @@
 """
-Alternating least-squares algorithms for tensor trains and tensor rings.
+Alternating least-squares algorithms for tensor trains, rings and grids.
 
 Sources define the tensor values; ALS optimizes one core at a time while the
 others remain fixed. Both engines and functions return decomposition objects
@@ -12,12 +12,14 @@ Public engine hierarchy and basic interfaces:
 
     tt_als(source, rank=..., ...) ─> TTALS(source).fit(...)
     tr_als(source, rank=..., ...) ─> TRALS(source).fit(...)
+    tg_als(source, rank=..., shape=...) ─> TGALS(source, shape=...).fit(...)
 
 :class:`TTALS` fits open chains with alternating forward and reverse sweeps.
 :class:`TRALS` reuses its source preparation and fits cyclic chains with
 forward sweeps. Each directional pass counts as one sweep. Matrix and Quantics
 sources select their corresponding result family through the same algorithms;
 structural batches are not supported.
+:class:`TGALS` fits open grids with alternating row-major sweeps.
 
 Construction and initialization:
 
@@ -133,6 +135,7 @@ from tensorkrowch.decompositions.als.sampling import (ExactRows,
                                                       TTLeverageRows,
                                                       UniformRows)
 from tensorkrowch.decompositions.als.solvers import LeastSquaresSolver
+from tensorkrowch.decompositions.als.tg import TGALS, tg_als
 from tensorkrowch.decompositions.als.tr import TRALS, tr_als
 from tensorkrowch.decompositions.als.tt import TTALS, tt_als
 
@@ -159,4 +162,6 @@ __all__ = [
     'tt_als',
     'TRALS',
     'tr_als',
+    'TGALS',
+    'tg_als',
 ]

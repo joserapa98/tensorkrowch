@@ -1,5 +1,5 @@
 """
-Recursive sketching for tensor train and tensor ring decompositions.
+Recursive sketching for tensor trains, rings and grids.
 
 Sketches retain information about a tensor through selected evaluations or
 contractions, without forming the complete tensor. Local tensors, called Phi,
@@ -14,10 +14,12 @@ Public engine hierarchy and basic interfaces:
             +-- TRRSS                          tr.py
 
     TTRS                                       tt.py
+    TGRSS                                      tg.py
 
     tt_rss(source, sketch_samples, ...) -> TTRSS(source).fit(...)
     tr_rss(source, sketch_samples, ...) -> TRRSS(source).fit(...)
     tt_rs(source, ...)                  -> TTRS(source).fit(...)
+    tg_rss(source, sketch_samples, ...) -> TGRSS(source).fit(...)
 
 :class:`TTRSS` constructs a TT from correlated sample configurations and
 source evaluations. :class:`TRRSS` shares that preparation and constructs a
@@ -25,6 +27,12 @@ cyclic TR using local loop openings. :class:`TTRS` instead contracts a finite
 source with supplied sketch operators. Engines store the source and strategy
 choices for repeated fits; functions provide concise entry points. Both return
 decomposition objects containing cores, metadata and optional diagnostics.
+
+:class:`TGRSS` builds a sequence of regional Phi operators on a grid and
+passes each one to a :class:`GridOpener`. Local corner and edge cores become
+fixed environments for adjacent sites. :class:`ALSGridOpener` fits these
+problems using exact or sampled ALS; a :class:`CallableGridOpener` can use
+another solver with the same fixed environments.
 
 Sampled evaluation and common preparation:
 
@@ -121,6 +129,7 @@ Results and diagnostics:
     TT-RSS / TT-RS -> TTDecomposition
     TR-RSS        -> TRDecomposition
         +-- matrix and Quantics result families when applicable
+    TG-RSS        -> TGDecomposition
 
 The adapters :func:`qtt_rss` and :func:`qtr_rss` use coordinate sources and
 layouts from ``formats`` through the sampled algorithms. ``verbose`` controls
@@ -148,6 +157,8 @@ from tensorkrowch.decompositions.sketching.sketches import (
     SampledSketch,
     SketchOperator,
     TTStackSketch)
+from tensorkrowch.decompositions.sketching.tg import (
+    ALSGridOpener, CallableGridOpener, GridOpener, TGRSS, tg_rss)
 from tensorkrowch.decompositions.sketching.tr import (TRRSS,
                                                       qtr_rss,
                                                       tr_rss)
@@ -182,4 +193,9 @@ __all__ = [
     'TRRSS',
     'tr_rss',
     'qtr_rss',
+    'GridOpener',
+    'ALSGridOpener',
+    'CallableGridOpener',
+    'TGRSS',
+    'tg_rss',
 ]

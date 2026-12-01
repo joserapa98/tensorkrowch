@@ -13,9 +13,15 @@ This script contains:
 """
 
 from math import prod
-from typing import Sequence, Tuple, Union
+from typing import Optional, Sequence, TYPE_CHECKING, Tuple, Union
 
 import torch
+
+
+if TYPE_CHECKING:
+    from tensorkrowch.formats.formats2d import TensorGrid, _Grid
+
+    from tensorkrowch.decompositions.sources.base import BaseSource
 
 
 def _normalize_positive_int(value: int, name: str) -> int:
@@ -92,3 +98,40 @@ def _unravel_indices(flat_ids: torch.Tensor,
         indices.append(torch.remainder(remainder, dimension))
         remainder = torch.div(remainder, dimension, rounding_mode='floor')
     return torch.stack(tuple(reversed(indices)), dim=1)
+
+
+def _grid_source(
+    source: Union[torch.Tensor, 'BaseSource', 'TensorGrid'],
+    shape: Optional[Sequence[int]],
+) -> Tuple['BaseSource', '_Grid']:
+    """Prepares a scalar discrete source and its row-major grid geometry."""
+    from tensorkrowch.formats.formats2d import TensorGrid, _Grid
+
+    from tensorkrowch.decompositions.sources.callable import CallableTensorSource
+    from tensorkrowch.decompositions.sources.factory import as_tensor_source
+    from tensorkrowch.decompositions.sources.quantics import CallableQuanticsSource
+
+    if isinstance(source, TensorGrid):
+        grid = _Grid(source.shape if shape is None else shape)
+        if grid.shape != source.shape:
+            raise ValueError('`shape` should match the TensorGrid shape')
+        source = CallableTensorSource(
+            source.evaluate,
+            in_dim=tuple(dim for row in source.in_dim for dim in row),
+            dtype=source.dtype,
+            device=source.device)
+    else:
+        if shape is None:
+            raise ValueError('`shape` is required without a TensorGrid source')
+        grid = _Grid(shape)
+        source = as_tensor_source(source)
+
+    if (not source.is_discrete_tensor) or source.is_matrix or \
+            isinstance(source, CallableQuanticsSource) or source.n_batches:
+        raise ValueError('`source` should be an unbatched discrete vector')
+    if (source.n_sites != grid.n_sites) or \
+            (source.in_sites != tuple(range(grid.n_sites))) or \
+            (source.out_shape != ()):
+        raise ValueError(
+            '`source` should provide one scalar per row-major grid index')
+    return source, grid

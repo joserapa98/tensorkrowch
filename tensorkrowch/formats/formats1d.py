@@ -6,7 +6,6 @@ This script contains:
         * _from_standard_cores
         * _canonicalize_cores
         * _redistribute
-        * _validate_minimal_options
 
     Public functions:
         * split_block
@@ -53,8 +52,10 @@ from tensorkrowch.utils import (_INTEGER_DTYPES, _validate_truncation,
 from tensorkrowch.formats.base import (_SafeList, RoundingInfo, SplitBlock,
                                        BlockLayout, SampleError, TensorFormat)
 from tensorkrowch.formats.bonds import BondFactors1D, VidalGauge
-from tensorkrowch.formats.orbits import (GaugeOrbit, TensorRingOrbit,
-                                         MinimalCanonicalInfo)
+from tensorkrowch.formats.orbits import (_minimize_orbit,
+                                         _validate_minimal_options,
+                                         MinimalCanonicalInfo,
+                                         TensorRingOrbit)
 
 
 if TYPE_CHECKING:
@@ -204,32 +205,6 @@ def _redistribute(cores: List[torch.Tensor],
 
     return cores, bond_factors
 
-
-def _validate_minimal_options(max_iter: int,
-                              lr: float,
-                              rtol: float,
-                              stagnation_rtol: float,
-                              patience: int,
-                              method: str,
-                              return_info: bool) -> None:
-    """Checks the options for cyclic minimal canonicalization."""
-    if not isinstance(return_info, bool):
-        raise TypeError('`return_info` should be bool type')
-    if not isinstance(method, str):
-        raise TypeError('`method` should be str type')
-    if method not in ('adam', 'gradient'):
-        raise ValueError("`method` should be 'adam' or 'gradient'")
-    for name, value in [('max_iter', max_iter), ('patience', patience)]:
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f'`{name}` should be int type')
-        if value < 1:
-            raise ValueError(f'`{name}` should be positive')
-    for name, value in [('lr', lr), ('rtol', rtol),
-                        ('stagnation_rtol', stagnation_rtol)]:
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f'`{name}` should be a real number')
-        if not isfinite(value) or value <= 0:
-            raise ValueError(f'`{name}` should be finite and positive')
 
 
 ###############################################################################
@@ -3951,104 +3926,12 @@ class _CyclicFormat1D(TensorFormat1D):  # MARK: _CyclicFormat1D
         """
         _validate_minimal_options(max_iter, lr, rtol, stagnation_rtol,
                                   patience, method, return_info)
-
-        # Optimize gauges on detached cores to avoid accumulating core gradients.
         orbit = TensorRingOrbit(self)
-        if not all(torch.isfinite(core).all() for core in orbit.cores):
-            raise ValueError('Minimal canonicalization requires finite cores')
-
-        detached = GaugeOrbit(
-            [core.detach() for core in orbit.cores], orbit.bonds)
-        scale = max(core.abs().amax().item() for core in detached.cores)
-        if scale == 0:
-            info = MinimalCanonicalInfo(
-                0, True, self._cores[0].real.new_zeros(()), 'tolerance')
-            return (self, info) if return_info else self
-        detached.cores = tuple(core / scale for core in detached.cores)
-
-        best_gauge = [torch.eye(rank, dtype=self.dtype, device=self.device)
-                      for rank in self._rank]
-        best_loss = detached.objective(best_gauge).item()
-        converged, iterations = False, 0
-        stop_reason = 'max_iter'
-        previous_error, stagnant_steps = None, 0
-        with torch.set_grad_enabled(method == 'adam'):
-            if method == 'adam':
-                parameters = [torch.zeros_like(gauge, requires_grad=True)
-                              for gauge in best_gauge]
-                optimizer = torch.optim.Adam(parameters, lr=lr)
-            else:
-                gauges = list(best_gauge)
-
-            for _ in range(max_iter):
-                iterations += 1
-                if method == 'adam':
-                    optimizer.zero_grad()
-                    gauges = [torch.matrix_exp(
-                        (parameter + parameter.transpose(-2, -1).conj()) / 2)
-                        for parameter in parameters]
-                if not all(torch.isfinite(gauge).all() for gauge in gauges):
-                    stop_reason = 'numerical_failure'
-                    break
-
-                try:
-                    cores = detached.apply(gauges)
-                except torch.linalg.LinAlgError:
-                    stop_reason = 'numerical_failure'
-                    break
-                loss = sum(core.abs().square().sum() / 2 for core in cores)
-                current = GaugeOrbit(cores, orbit.bonds)
-                with torch.no_grad():
-                    error = current.gram_imbalance(relative=True)
-                if not torch.isfinite(loss) or not torch.isfinite(error):
-                    stop_reason = 'numerical_failure'
-                    break
-
-                loss_value = loss.item()
-                if loss_value < best_loss:
-                    best_loss = loss_value
-                    best_gauge = [gauge.detach() for gauge in gauges]
-                error_value = error.item()
-                if previous_error is not None:
-                    error_scale = max(error_value, previous_error)
-                    change = abs(error_value - previous_error) / (
-                        error_scale if error_scale > 0 else 1)
-                    stagnant_steps = (stagnant_steps + 1
-                                      if change <= stagnation_rtol else 0)
-                previous_error = error_value
-
-                if (error_value <= rtol) or (stagnant_steps >= patience):
-                    converged = True
-                    stop_reason = ('tolerance' if error_value <= rtol
-                                   else 'stagnation')
-                    best_gauge = [gauge.detach() for gauge in gauges]
-                    break
-
-                if method == 'adam':
-                    loss.backward()
-                    if not all(torch.isfinite(parameter.grad).all()
-                               for parameter in parameters):
-                        stop_reason = 'numerical_failure'
-                        break
-                    if iterations < max_iter:
-                        optimizer.step()
-                elif iterations < max_iter:
-                    increments = [torch.matrix_exp(-lr * (left - right) /
-                                                   (2 * loss))
-                                  for left, right in current.gram_matrices()]
-                    gauges = [gauge @ increment
-                              for gauge, increment in zip(gauges, increments)]
-
-        # Apply the stopping iterate, or the best finite fallback, to the cores.
-        self._set_standard_cores(orbit.apply(best_gauge))
-        if return_info:
-            info = MinimalCanonicalInfo(iterations,
-                                        converged,
-                                        TensorRingOrbit(self).gram_imbalance(
-                                            relative=True),
-                                        stop_reason)
-            return self, info
-        return self
+        cores, info = _minimize_orbit(orbit, max_iter, lr, rtol, method,
+                                      stagnation_rtol, patience, return_info)
+        if cores is not None:
+            self._set_standard_cores(cores)
+        return (self, info) if return_info else self
 
 
 class TT(_OpenFormat1D, _VectorFormat1D):  # MARK: TT
